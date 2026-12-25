@@ -1,9 +1,13 @@
 {
-  "slug": "my-web-app",
+  "schema_version": 1,
+  "id": "my-web-app",
   "name": "My Web App",
   "category": "Work",
+  "kind": "dev-server",
+  "toolchain": "studio",
   "url": "http://127.0.0.1:5173/",
-  "health_url": "http://127.0.0.1:5173/",
-  "note": "Replace the directory and command with your project's development setup.",
-  "processes": [{"name": "web", "repo": "/path/to/your/project", "command": "npm run dev -- --host 127.0.0.1 --port 5173", "ports": [5173]}]
+  "setup": [["npm", "ci"]],
+  "processes": [
+    {"name":"web", "cwd":".", "command":["npm","run","dev","--","--host","127.0.0.1","--port","5173"], "ports":[5173]}
+  ]
 }

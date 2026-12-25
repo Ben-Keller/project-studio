@@ -1,14 +1,16 @@
 #include <mach-o/dyld.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
     (void)argc;
     char path[PATH_MAX];
-    uint32_t size = sizeof(path);
-    if (_NSGetExecutablePath(path, &size) != 0) return 1;
+    char executable[PATH_MAX];
+    uint32_t size = sizeof(executable);
+    if (_NSGetExecutablePath(executable, &size) != 0 || !realpath(executable, path)) return 1;
     char *slash = strrchr(path, '/');
     if (!slash) return 1;
     *slash = '\0';

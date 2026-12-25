@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project workspace · Project Studio</title>
+<link rel="stylesheet" href="/project-studio-assets/studio-header.css">
+<link rel="stylesheet" href="/project-studio-assets/project-hub.css">
+</head>
+<body><!-- studio-header -->
+<main id="hub">
+  <div class="hub-row">
+    <div class="hub-tools"><a href="/directory">← Directory</a><span id="hubMeta"></span></div>
+    <button id="hubRefresh" type="button">Refresh</button>
+  </div>
+  <div class="hub-head">
+    <h2 id="hubTitle">Project workspace</h2>
+    <div class="hub-tools" id="hubActions"></div>
+  </div>
+  <div id="hubNotice" role="status" aria-live="polite">Loading project…</div>
+  <div id="hubContent" hidden>
+    <div class="hub-grid">
+      <div>
+        <section>
+          <div class="hub-head"><h3>Project checks</h3><a id="hubCheckLink">All checks →</a></div>
+          <div id="hubChecks"></div>
+        </section>
+        <section id="hubAppSection">
+          <div class="hub-head"><h3>Apps</h3><span id="hubAppCount"></span></div>
+          <div id="hubApps"></div>
+        </section>
+        <section>
+          <div class="hub-head"><h3>Working folders</h3><a id="hubFoldersLink">Directory →</a></div>
+          <div id="hubFolders"></div>
+        </section>
+        <section>
+          <div class="hub-head"><h3>Deliverables</h3><a href="/deliverables">Schedule →</a></div>
+          <div id="hubDeliverables"></div>
+        </section>
+      </div>
+      <div>
+        <section>
+          <div class="hub-head"><h3>Handoff</h3><button id="hubEdit" type="button">Edit</button></div>
+          <div id="hubActive"></div>
+          <div id="hubHandoff"></div>
+          <form id="hubEditor" hidden>
+            <label for="hubNote">Private note for Codex and Claude. Omit credentials and finances.</label>
+            <textarea id="hubNote" rows="7" required placeholder="Objective, decisions, checks and next action"></textarea>
+            <div class="hub-tools"><button class="primary" type="submit">Save handoff</button><button type="button" id="hubCancel">Cancel</button><span id="hubBytes"></span></div>
+            <p id="hubNoteStatus" role="alert"></p>
+          </form>
+        </section>
+        <section>
+          <div class="hub-head"><h3>Recent activity</h3></div>
+          <div id="hubRecent"></div>
+          <p id="hubScope"></p>
+        </section>
+        <section>
+          <div class="hub-head"><h3>Related projects</h3><button type="button" id="hubAdd">Link</button></div>
+          <div id="hubRelations"></div>
+          <form class="hub-tools" id="hubLinker" hidden>
+            <select id="hubKind" aria-label="Relationship"><option value="related">Related to</option><option value="needs">Depends on</option></select>
+            <select id="hubPeer" aria-label="Project to link"></select>
+            <button type="submit" class="primary">Link</button>
+            <button id="hubClose" type="button">Cancel</button>
+          </form>
+          <p id="hubRelationStatus" role="alert"></p>
+        </section>
+      </div>
+    </div>
+  </div>
+</main>
+<script src="/project-studio-assets/project-hub.js"></script>
+</body></html>

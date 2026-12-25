@@ -63,6 +63,34 @@ class AuthBoundaryTests(unittest.TestCase):
         _, h, _ = self.request('GET', '/project-studio-assets/docs/credentials.md', owner=True)
         self.assertEqual({k.lower():v for k,v in h.items()}['cache-control'], 'no-store')
 
+    def test_check_results_require_the_workspace_session(self):
+        path = '/directory?view=checks'
+        self.assertNotIn(b'id="checkRows"', self.request('GET', path)[2])
+        status, headers, body = self.request('GET', path, owner=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="checkRows"', body)
+        self.assertIn(b'aria-current="page">Directory', body)
+        self.assertEqual({k.lower():v for k,v in headers.items()}['cache-control'], 'no-store')
+        self.assertEqual(self.request('POST', '/api/directory', {'action':'checks'})[0], 401)
+        self.assertEqual(self.request('POST', '/api/directory', {'action':'checks','external':'yes'}, owner=True)[0], 400)
+        with patch('app.checks.scan', return_value={'rows':[]}) as scan:
+            status, _, body = self.request('POST', '/api/directory', {'action':'checks'}, owner=True)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['rows'], [])
+            scan.assert_called_once_with(external=False, mode='functional', record=True)
+
+    def test_project_views_and_actions_require_workspace_session(self):
+        for view, identifier in [('project',b'id="hubContent"'), ('discover',b'id="discoverRows"')]:
+            path='/directory?view='+view
+            self.assertNotIn(identifier, self.request('GET',path)[2])
+            self.assertIn(identifier, self.request('GET',path,owner=True)[2])
+        for action in ('workspace','stages','profiles','search','checks-last','discover'):
+            self.assertEqual(self.request('POST','/api/directory',dict(action=action))[0],401)
+        for name in ('project-hub','discovery'):
+            self.assertEqual(self.request('GET','/project-studio-assets/'+name+'.html',owner=True)[0],404)
+        for action in ('search','profiles','checks-last'):
+            self.assertEqual(self.request('POST','/api/directory',dict(action=action),owner=True)[0],200)
+
     def test_state_requires_independent_owner_authority(self):
         self.assertEqual(self.request('GET','/api/credentials/state')[0],401)
         with patch.object(vault,'inventory',return_value={'credentials':[]}):
@@ -91,6 +119,26 @@ class AuthBoundaryTests(unittest.TestCase):
         with patch.object(launcher,'_find_app',return_value=object()),patch.object(launcher,'_start_app',return_value={'ready':True}) as start:
             self.assertEqual(self.request('POST','/api/apps/demo/launch',owner=True)[0],200)
             self.assertEqual(start.call_count,1)
+
+    def test_external_link_supports_redirect_focus_and_inline_responses(self):
+        from types import SimpleNamespace
+        link = SimpleNamespace(slug='demo', name='A & B', url='https://example.org/?a=1&b=2')
+        path = '/links/demo/open'
+        with (patch.object(launcher, '_find_static_link', return_value=link),
+              patch.object(launcher, '_record_item_event'),
+              patch.object(launcher, '_focus_existing_browser_tab', return_value={}) as focus):
+            status, headers, body = self.request('POST', path, owner=True)
+            self.assertEqual(status, 200)
+            self.assertIn(b'0;url=https://example.org/?a=1&amp;b=2', body)
+            self.assertEqual(body.count(b'studio-auth.js'), 1)
+            self.assertEqual(headers['cache-control'], 'no-store')
+            focus.return_value = {'focused': True, 'browser': 'Browser'}
+            status, _, body = self.request('POST', path, owner=True)
+            self.assertEqual(status, 200)
+            self.assertIn(b'Opened A &amp; B', body)
+            status, _, body = self.request('POST', path, owner=True, headers={'X-Studio-Inline': '1'})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), dict(ready=True, url=link.url, focused_existing_tab=True))
 
     def test_alias_removed_and_all_html_disallows_frames(self):
         for path in ['/credentials','/project-studio-assets/credentials.html','/apps/demo/open']:

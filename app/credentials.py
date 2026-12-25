@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import threading
 from app import auth as studio_auth
+from app import navigation
 from app.credential_triage import CLASSES, enrich_inventory
 from urllib.parse import urlparse
 
@@ -403,7 +404,7 @@ def write_manifest(data):
     permitted = {str(Path(p).resolve()) for p in card['paths']}
     if str(root) not in permitted or not root.is_dir():
         raise CredentialError('Choose an existing folder listed for this project.')
-    from install_related_desktop_apps import default_apps
+    from app.launchers import default_apps
     commands = []
     for app in default_apps():
         if app.slug == project:
@@ -475,7 +476,8 @@ def handle(handler, mutation=False):
     try:
         if not mutation:
             if path == '/credentials':
-                respond(handler, (ROOT / 'assets' / 'credentials.html').read_text(), kind='text/html')
+                page = (ROOT / 'assets' / 'credentials.html').read_text()
+                respond(handler, page.replace('<!-- studio-header -->', navigation.header('Keys'), 1), kind='text/html')
             elif path == '/credentials/report':
                 # Snapshot has inline scripts/styles and contains metadata only.
                 body = (inventory_root() / 'credential-report.html').read_bytes() if (inventory_root() / 'credential-report.html').exists() else b'<h1>No report yet</h1><p>Connect a provider or add credential references to get started.</p>'

@@ -1,0 +1,35 @@
+/* Shared credential service navigation. */
+
+.project-onboarding { width: min(540px, calc(100vw - 40px)); max-height: 85vh; overflow: auto; color: #e1eeee; background: #122733; border: 1px solid #547582; padding: 28px; }
+.project-onboarding::backdrop { background: #07131dcc; }
+.project-onboarding label { display: block; margin: 12px 0; }
+.project-onboarding select, .project-onboarding input:not([type=checkbox]) { display: block; box-sizing: border-box; width: 100%; margin-top: 6px; padding: 10px; color: inherit; background: #091b26; border: 1px solid #547582; }
+.project-onboarding [role=status] { color: #ffcfab; }
+.project-onboarding button { padding: 9px 15px; color: #e1eeee; background: #24444e; border: 1px solid #547582; cursor: pointer; }
+.project-onboarding button[type=submit] { background: #a6e8d5; color: #122733; }
+
+#projectQueue button {
+  border:1px solid var(--line); background:#112e42; color:var(--text); border-radius:20px;
+  padding:8px 14px; font:inherit; font-weight:600; font-size:12px; cursor:pointer; white-space:nowrap;
+}
+#projectQueue button.primary { color:#071f28; background:var(--green); }
+#projectQueue { width:min(680px,94vw); max-height:82vh; padding:0 24px 24px; color:var(--text);
+  border:1px solid var(--line); border-radius:20px; background:#0b2030; }
+#projectQueue::backdrop { background:#03111ecc; backdrop-filter:blur(6px); }
+#projectQueue .queue-head { display:flex; align-items:center; justify-content:space-between;
+  position:sticky; top:0; background:#0b2030; z-index:2; }
+#projectQueue section { margin:12px 0; padding:16px; border:1px solid var(--line); border-radius:14px; }
+#projectQueue small, #queueStatus {color:var(--green)}
+#projectQueue h3 { margin:10px 0; }
+#projectQueue p { font-size:14px; overflow-wrap:anywhere; }
+#projectQueue pre, #projectQueue textarea { padding:12px; background:#041723; color:#c5ebf5; border:0;
+  border-radius:8px; width:100%; white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.55 monospace; }
+#projectQueue textarea { min-height:100px; }
+#projectQueue details { border-top:1px solid var(--line); padding:12px 0; }
+#projectQueue summary { cursor:pointer; overflow-wrap:anywhere; }
+#projectQueue button { margin:4px 6px 4px 0; }
+#projectQueue button:hover { border-color:var(--green); }
+
+.tool-card h2 .new-app { color:#ff515d; margin-left:.18em; font-weight:800; vertical-align:super; font-size:.8em; }
+.launch-notice { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); z-index:10000; padding:12px 20px; border:1px solid #ffffff30; border-radius:16px; background:#162331; color:white; box-shadow:0 5px 22px #0004; }
+.launch-notice a { color:#85e6d6; }

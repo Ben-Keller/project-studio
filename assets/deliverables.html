@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Deliverables · Project Studio</title>
+<link rel="stylesheet" href="/project-studio-assets/studio-header.css">
+<link rel="stylesheet" href="/project-studio-assets/deliverables.css">
+</head><body>
+<!-- studio-header -->
+<main>
+<div class="line"><div><h2>Deliverables</h2><p id="summary" aria-live="polite">Reading local schedules…</p></div>
+<div class="line group"><button id="register">Work Register ↗</button><button id="log">+ Log work</button><button class="primary" id="add">+ Contract / ToR</button></div></div>
+<div class="line toolbar"><div id="modes"><button data-page="Timeline">Timeline</button><button data-page="Agenda">Agenda</button><button data-page="Timesheets">Timesheets</button></div>
+<div class="line group"><select id="contract" aria-label="Filter contract"></select><button id="refresh">Refresh</button></div></div>
+<div id="notice" role="status"></div>
+<div id="content"></div>
+<footer>Local planning copy · Changes stay in Studio. File submissions and reconcile confirmed entries in the private Work Register separately.</footer>
+</main>
+<dialog id="editor"><form id="details">
+<div class="line"><h3 id="heading"></h3><button class="close" type="button" aria-label="Close">✕</button></div>
+<section id="fields"></section>
+<div class="line bottom"><p id="error" role="alert"></p><button type="submit" class="primary" id="save">Save</button></div>
+</form></dialog>
+<script src="/project-studio-assets/deliverables.js"></script>
+</body></html>

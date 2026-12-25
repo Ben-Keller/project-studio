@@ -10,14 +10,14 @@ ROOT=Path(__file__).resolve().parents[1]
 SPARKLE_VERSION='2.10.1'
 SPARKLE_SHA256='1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27'
 
-def sparkle():
+def sparkle(destination=None):
     cache=ROOT/'release/vendor';cache.mkdir(exist_ok=True)
     archive=cache/'sparkle.tar.xz'
     if not archive.exists():
         subprocess.run(['curl','--fail','--location','--retry','3',f'https://github.com/sparkle-project/Sparkle/releases/download/{SPARKLE_VERSION}/Sparkle-{SPARKLE_VERSION}.tar.xz','-o',str(archive)],check=True)
     if hashlib.sha256(archive.read_bytes()).hexdigest()!=SPARKLE_SHA256:
         raise RuntimeError('Sparkle checksum mismatch; refusing to build')
-    destination=cache/'sparkle'
+    destination=destination or cache/'sparkle'
     if destination.exists():shutil.rmtree(destination)
     destination.mkdir()
     with tarfile.open(archive) as source:source.extractall(destination,filter='data')

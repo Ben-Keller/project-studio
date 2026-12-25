@@ -13,8 +13,9 @@ root=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='studio-native-') as directory:
     with socket.socket() as probe:
         probe.bind(('127.0.0.1',0)); port=probe.getsockname()[1]
-    env={**os.environ,'PROJECT_STUDIO_DATA_DIR':directory,'PROJECT_STUDIO_PORT':str(port)}
-    command=[str(root/'release/build/Project Studio.app/Contents/MacOS/ProjectStudio')]
+    env={**os.environ,'PROJECT_STUDIO_DATA_DIR':directory,'PROJECT_STUDIO_PORT':str(port),
+         'PROJECT_STUDIO_TEST_WINDOW':'hidden'}
+    command=[str(Path(os.environ.get('STUDIO_TEST_BUILD',root/'release/build'))/'Project Studio.app/Contents/MacOS/ProjectStudio')]
     app=subprocess.Popen(command,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     pids=set()
     second=None

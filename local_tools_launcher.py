@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import argparse
-import html
+import hashlib
 import json
-import mimetypes
 import os
 import re
 import signal
+from functools import lru_cache, partial
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -17,10 +16,10 @@ import urllib.error
 import urllib.request
 import webbrowser
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_STUDIO_ROOT = SCRIPT_DIR
@@ -28,12 +27,41 @@ REPO_ROOT = PROJECT_STUDIO_ROOT
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from install_related_desktop_apps import AppLauncher, LaunchProcess, default_apps  # noqa: E402
+from app.launchers import AppLauncher, LaunchProcess, apps_from_catalog, default_apps  # noqa: E402
 from app import credentials as studio_credentials  # noqa: E402
 from app import auth as studio_auth
-from app.paths import state_root, cli_command
+from app import directory as project_directory
+from app.paths import state_root, cli_command, mac_root
 from app.registry import catalog
-from app.workspace import preferences, save_preferences, MEDIA
+from app.storage import atomic_json
+from app.server import pages, rendering
+from app.server.pages import _app_loading_html
+from app.server.rendering import _card_address, _tag_choices, _tag_folder
+from app.server.responses import _json_response
+from app.server.routes import StudioHandler
+from app.runtime import processes as runtime_processes
+# Preserve the launcher entry points used by existing callers and tests.
+from app.runtime.ports import (
+    url_host_port as _url_host_port,
+    port_listening as _port_listening,
+    url_with_port as _url_with_port,
+    url_origin as _url_origin,
+    app_health_url as _app_health_url,
+    can_bind_port as _can_bind_port,
+    available_port as _available_port,
+    rewrite_command_port as _rewrite_command_port,
+)
+from app.runtime.processes import (
+    describe_port_owners as _describe_port_owners,
+    pid_alive as _pid_alive,
+    read_pid as _read_pid,
+    pids_for_port as _pids_for_port,
+    process_port_pids as _process_port_pids,
+)
+from app import deployments
+from app import projects as discovery
+from app.workspace import preferences, MEDIA, portfolio_copy, preview_root
+_CATALOG_LOCK = threading.Lock()
 _user_catalog = catalog()
 
 STATE_ROOT = state_root() / "launchers"
@@ -41,10 +69,9 @@ UI_STATE_DIR = state_root() / "launcher-ui"
 PROJECT_STUDIO_ASSETS = SCRIPT_DIR / "assets"
 STATUS_CACHE_TTL_SECONDS = 10.0
 ITEM_EVENT_LIMIT = 40
-PORT_SEARCH_LIMIT = 60
 _STATUS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _STATUS_CACHE_LOCK = threading.Lock()
-_STATUS_REFRESHING: set[str] = set()
+_CATALOG_REFRESH = threading.Lock()
 _ITEM_STATE_LOCK = threading.Lock()
 LOCAL_PATH = ":".join(
     [
@@ -60,34 +87,25 @@ LOCAL_PATH = ":".join(
     ]
 )
 
-CARD_ASSETS = _user_catalog["metadata"].get("CARD_ASSETS", {})
-
-CARD_GROUPS = _user_catalog["metadata"].get("CARD_GROUPS", {})
-
-TAG_FILTERS = _user_catalog["metadata"].get("TAG_FILTERS", [])
-
-CARD_TAGS = _user_catalog["metadata"].get("CARD_TAGS", {})
-
-APP_VERSION_OPTIONS = _user_catalog["metadata"].get("APP_VERSION_OPTIONS", {})
-
-APP_DEFAULT_VERSIONS = _user_catalog["metadata"].get("APP_DEFAULT_VERSIONS", {})
+def _metadata(key):
+    return _user_catalog['metadata'].get(key, {})
 
 
 def _app_version_options(slug: str) -> tuple[dict[str, str], ...]:
-    return APP_VERSION_OPTIONS.get(slug, ())
+    return deployments.options(_user_catalog, slug)
 
 
 def _app_version_option(slug: str, requested: str = "") -> dict[str, str] | None:
     options = _app_version_options(slug)
     if not options:
         return None
-    selected = requested or APP_DEFAULT_VERSIONS.get(slug, "")
+    selected = requested or _metadata('APP_DEFAULT_VERSIONS').get(slug, "")
     return next((item for item in options if item["id"] == selected), options[0])
 
 
 def _card_tags(slug: str) -> tuple[str, ...]:
-    tags = set(CARD_TAGS.get(slug, ()))
-    group = CARD_GROUPS.get(slug, {})
+    tags = set(_metadata('CARD_TAGS').get(slug, ()))
+    group = _metadata('CARD_GROUPS').get(slug, {})
     if group.get("agency") == "undp-seh":
         tags.add("seh")
     if group.get("agency") == "gef" or "sgp" in slug:
@@ -100,18 +118,17 @@ def _card_tags(slug: str) -> tuple[str, ...]:
 
 
 def _card_tag_labels(slug: str) -> list[str]:
-    labels = {item["id"]: item["label"] for item in TAG_FILTERS}
+    labels = {item["id"]: item["label"] for item in _user_catalog["metadata"].get("TAG_FILTERS", [])}
     return [labels[tag] for tag in _card_tags(slug) if tag in labels]
 
 
 DEFAULT_RESOURCE_POLICY: dict[str, Any] = {"mode": "monitor", "label": "Local app"}
 
-RESOURCE_POLICIES = _user_catalog["metadata"].get("RESOURCE_POLICIES", {})
 
 
 def _resource_policy(slug: str) -> dict[str, Any]:
     policy = dict(DEFAULT_RESOURCE_POLICY)
-    policy.update(RESOURCE_POLICIES.get(slug, {}))
+    policy.update(_metadata('RESOURCE_POLICIES').get(slug, {}))
     return policy
 
 
@@ -126,6 +143,7 @@ class StaticLink:
     icon_secondary: str
     icon_accent: str
     icon_motif: str
+    category: str = ""
 
 
 @dataclass(frozen=True)
@@ -138,6 +156,7 @@ class PlaceholderTool:
     icon_secondary: str
     icon_accent: str
     icon_motif: str
+    category: str = ""
 
 
 def _placeholder_tools() -> tuple[PlaceholderTool, ...]:
@@ -145,85 +164,35 @@ def _placeholder_tools() -> tuple[PlaceholderTool, ...]:
 
 
 def _static_links() -> tuple[StaticLink, ...]:
-    return tuple(StaticLink(**item) for item in _user_catalog['links'])
+    return tuple(StaticLink(**item) for item in [*_user_catalog['links'], *deployments.extra_links(_user_catalog)])
 
 
 def _status_url(url: str, timeout: float = 0.14) -> bool:
+    return _probe_url(url, timeout)[0]
+
+
+_FOLDER_DENIED = (
+    "macOS is blocking this launched app from reading files in its project folder. "
+    "Check Project Studio in System Settings → Privacy & Security → Files & Folders before retrying."
+)
+
+
+def _probe_url(url: str, timeout: float) -> tuple[bool, str]:
+    """Use one response for readiness and diagnostics, even when compilation fails."""
     try:
         request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
         with urllib.request.urlopen(request, timeout=timeout):
-            return True
-    except Exception:
-        return False
-
-
-def _url_failure_diagnostic(url: str, timeout: float = 0.18) -> str:
-    try:
-        request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
-        with urllib.request.urlopen(request, timeout=timeout):
-            return ""
+            return True, ""
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read(2400).decode("utf-8", errors="replace").lower()
         except Exception:
             body = ""
         if "operation not permitted" in body or "eperm" in body or "no permission" in body:
-            return (
-                "macOS is blocking this launched app from reading files in its project folder. "
-                "Grant Project Studio access to Documents or Full Disk Access, then stop and reopen the app."
-            )
-        return f"Server is listening but returned HTTP {exc.code}. Stop and reopen this app after checking its logs."
+            return False, _FOLDER_DENIED
+        return False, f"Server is listening but returned HTTP {exc.code}. Stop and reopen this app after checking its logs."
     except Exception:
-        return ""
-
-
-def _url_host_port(url: str) -> tuple[str, int] | None:
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return None
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    return parsed.hostname, port
-
-
-def _port_listening_host_port(host: str, port: int, timeout: float = 0.08) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-def _port_listening(url: str, timeout: float = 0.08) -> bool:
-    endpoint = _url_host_port(url)
-    if endpoint is None:
-        return False
-    host, port = endpoint
-    return _port_listening_host_port(host, port, timeout=timeout)
-
-
-def _url_with_port(url: str, port: int) -> str:
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return url
-    host = parsed.hostname
-    netloc = f"{host}:{port}"
-    if parsed.username:
-        auth = parsed.username
-        if parsed.password:
-            auth += f":{parsed.password}"
-        netloc = f"{auth}@{netloc}"
-    return parsed._replace(netloc=netloc).geturl()
-
-
-def _url_origin(url: str) -> str:
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return url
-    port = parsed.port
-    default_port = 443 if parsed.scheme == "https" else 80
-    host = parsed.hostname
-    netloc = host if not port or port == default_port else f"{host}:{port}"
-    return parsed._replace(netloc=netloc, path="/", params="", query="", fragment="").geturl()
+        return False, ""
 
 
 def _mac_process_running(process_name: str) -> bool:
@@ -351,66 +320,6 @@ end run
     return {"attempted": True, "focused": False, "url": exact_url, "origin": target_origin, "allow_prefix": allow_prefix == "1", "attempts": attempted}
 
 
-def _focused_tab_html(name: str, url: str, tab_focus: dict[str, Any]) -> str:
-    browser = html.escape(str(tab_focus.get("browser") or "browser"))
-    escaped_name = html.escape(name)
-    escaped_url = html.escape(url)
-    return f'''<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Opened {escaped_name}</title>
-  <style>
-    :root {{ color-scheme: dark; font-family: Avenir Next, Helvetica Neue, Helvetica, Arial, sans-serif; }}
-    * {{ box-sizing: border-box; }}
-    body {{ min-height: 100vh; margin: 0; display: grid; place-items: center; color: #ecf7ff; background: radial-gradient(circle at 18% 16%, rgba(67,184,242,.22), transparent 28rem), linear-gradient(145deg, #05111c, #0a1a28 58%, #08121b); }}
-    main {{ width: min(560px, calc(100vw - 32px)); padding: 28px; border: 1px solid rgba(158,214,237,.18); border-radius: 24px; background: rgba(10,28,43,.78); box-shadow: 0 26px 90px rgba(0,0,0,.36); }}
-    p.eyebrow {{ margin: 0 0 10px; color: #9ddcf0; font-size: 12px; letter-spacing: .18em; text-transform: uppercase; }}
-    h1 {{ margin: 0; font-size: clamp(30px, 6vw, 48px); line-height: .98; letter-spacing: -.05em; }}
-    p {{ color: rgba(236,247,255,.68); line-height: 1.55; }}
-    a {{ color: #9ddcf0; font-weight: 850; }}
-  </style>
-</head>
-<body>
-  <main>
-    <p class="eyebrow">Existing tab focused</p>
-    <h1>{escaped_name}</h1>
-    <p>Project Studio found an existing {browser} tab for this app and brought it forward.</p>
-    <p><a href="{escaped_url}" target="_blank" rel="noopener">Open a new tab instead</a> · <a href="/">Back to Project Studio</a></p>
-  </main>
-  <script>setTimeout(() => window.location.replace('/'), 1200);</script>
-</body>
-</html>'''
-
-
-def _pid_command(pid: int) -> str:
-    try:
-        result = subprocess.run(
-            ["/bin/ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            timeout=0.35,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return result.stdout.strip()
-
-
-def _describe_port_owners(port: int) -> str:
-    pids = _pids_for_port(port)
-    if not pids:
-        return ""
-    parts = []
-    for pid in pids[:4]:
-        command = _pid_command(pid)
-        label = command.split(" ", 1)[0] if command else "process"
-        parts.append(f"pid {pid} ({Path(label).name})")
-    extra = f" and {len(pids) - 4} more" if len(pids) > 4 else ""
-    return ", ".join(parts) + extra
-
-
 def _runtime_url_from_state(slug: str) -> str:
     state = _read_item_state(slug)
     value = state.get("runtime_url")
@@ -419,6 +328,8 @@ def _runtime_url_from_state(slug: str) -> str:
 
 def _effective_app_url(app: AppLauncher) -> str:
     runtime_url = _runtime_url_from_state(app.slug)
+    if not runtime_url or runtime_url == app.url:
+        return app.url
     configured_endpoint = _url_host_port(app.url)
     runtime_endpoint = _url_host_port(runtime_url) if runtime_url else None
     if configured_endpoint and runtime_endpoint and configured_endpoint[1] != runtime_endpoint[1]:
@@ -432,71 +343,9 @@ def _effective_app_url(app: AppLauncher) -> str:
         )
         if not allowed_dynamic_port:
             runtime_url = ""
-    if runtime_url and (
-        _status_url(_app_health_url(app, runtime_url), timeout=0.08)
-        or _port_listening(runtime_url, timeout=0.04)
-    ):
+    if runtime_url and _port_listening(runtime_url, timeout=0.04):
         return runtime_url
     return app.url
-
-
-def _app_health_url(app: AppLauncher, runtime_url: str | None = None) -> str:
-    """Keep readiness probes cheap while preserving the user-facing app URL."""
-    runtime_url = runtime_url or app.url
-    health_url = str(getattr(app, "health_url", "") or "").strip()
-    if not health_url:
-        return runtime_url
-    configured_endpoint = _url_host_port(app.url)
-    runtime_endpoint = _url_host_port(runtime_url)
-    if configured_endpoint and runtime_endpoint and configured_endpoint[1] != runtime_endpoint[1]:
-        return _url_with_port(health_url, runtime_endpoint[1])
-    return health_url
-
-
-def _can_bind_port(host: str, port: int) -> bool:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            # A stopped server may leave connections in TIME_WAIT, not an active listener.
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind((host, port))
-            return True
-    except OSError:
-        return False
-
-
-def _available_port(host: str, preferred: int) -> int | None:
-    if _can_bind_port(host, preferred):
-        return preferred
-    for port in range(preferred + 1, preferred + PORT_SEARCH_LIMIT + 1):
-        if port > 65535:
-            break
-        if _can_bind_port(host, port):
-            return port
-    return None
-
-
-def _rewrite_command_port(command: str, old_port: int, new_port: int) -> tuple[str, bool]:
-    if old_port == new_port:
-        return command, False
-    original = command
-    replacements = (
-        (rf"(--port\s+){old_port}\b", rf"\g<1>{new_port}"),
-        (rf"(--port=){old_port}\b", rf"\g<1>{new_port}"),
-        (rf"(--bind-port\s+){old_port}\b", rf"\g<1>{new_port}"),
-        (rf"(PORT=){old_port}\b", rf"\g<1>{new_port}"),
-        (rf"(RBAP_PORT=){old_port}\b", rf"\g<1>{new_port}"),
-        (rf"(127\.0\.0\.1:){old_port}\b", rf"\g<1>{new_port}"),
-        (rf"(localhost:){old_port}\b", rf"\g<1>{new_port}"),
-    )
-    for pattern, replacement in replacements:
-        command = re.sub(pattern, replacement, command)
-    # python -m http.server uses a positional port. Keep this intentionally narrow.
-    command = re.sub(
-        rf"(python3?\s+-m\s+http\.server\s+){old_port}\b",
-        rf"\g<1>{new_port}",
-        command,
-    )
-    return command, command != original
 
 
 def _prepare_launch_process(app: AppLauncher, process: LaunchProcess) -> tuple[LaunchProcess | None, dict[str, Any]]:
@@ -575,30 +424,17 @@ def _prepare_launch_process(app: AppLauncher, process: LaunchProcess) -> tuple[L
     return None, details
 
 
-def _repo_probe_file(repo: Path) -> Path | None:
-    for name in ("index.html", "package.json", "pyproject.toml", "README.md"):
-        candidate = repo / name
-        if candidate.is_file():
-            return candidate
-    try:
-        return next((item for item in repo.iterdir() if item.is_file()), None)
-    except OSError:
-        return None
-
-
 def _repo_access_error(repo: Path) -> str | None:
-    if not repo.exists():
-        return f"Missing repo: {repo}"
-    probe = _repo_probe_file(repo)
-    if probe is None:
-        return None
+    """Check the selected directory without opening an arbitrary project file."""
     try:
-        with probe.open("rb") as fh:
-            fh.read(1)
+        with os.scandir(repo) as entries:
+            next(entries, None)
+    except (FileNotFoundError, NotADirectoryError):
+        return f"Missing repo: {repo}"
     except PermissionError:
         return (
-            "macOS denied file access to this project folder. Grant Project Studio access to Documents "
-            "or Full Disk Access, then retry."
+            "macOS denied access to this project folder. Check Project Studio in "
+            "System Settings → Privacy & Security → Files & Folders before retrying."
         )
     except OSError as exc:
         return f"Cannot read project folder: {exc}"
@@ -608,248 +444,13 @@ def _repo_access_error(repo: Path) -> str | None:
 def _permission_diagnostic(app: AppLauncher) -> str:
     text = _logs(app).lower()
     if "operation not permitted" in text or "eperm" in text or "no permission to list directory" in text:
-        return (
-            "macOS is blocking this launched app from reading files in its project folder. "
-            "Grant Project Studio access to Documents or Full Disk Access, then stop and reopen the app."
-        )
+        return _FOLDER_DENIED
     return ""
-
-
-def _pid_alive(pid: int) -> bool:
-    # Project Studio is the direct parent for managed shell processes. Reap an
-    # exited child before probing it: a zombie still answers kill(pid, 0), which
-    # otherwise makes a failed launch look permanently alive.
-    try:
-        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
-    except (ChildProcessError, OSError):
-        pass
-    else:
-        if reaped_pid == pid:
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def _pid_group_id(pid: int) -> int | None:
-    try:
-        return os.getpgid(pid)
-    except OSError:
-        return None
-
-
-def _pid_group_alive(pid: int) -> bool:
-    try:
-        os.killpg(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
-def _read_pid(path: Path) -> int | None:
-    try:
-        value = path.read_text(encoding="utf-8").strip()
-        return int(value) if value else None
-    except Exception:
-        return None
-
-
-def _pids_for_port(port: int) -> list[int]:
-    lsof = "/usr/sbin/lsof"
-    if not Path(lsof).exists():
-        return []
-    try:
-        result = subprocess.run(
-            [lsof, "-nP", f"-tiTCP:{port}", "-sTCP:LISTEN"],
-            capture_output=True,
-            text=True,
-            timeout=0.5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode not in {0, 1}:
-        return []
-    pids: list[int] = []
-    for line in result.stdout.splitlines():
-        try:
-            pids.append(int(line.strip()))
-        except ValueError:
-            continue
-    return pids
-
-
-def _process_port_pids(process: LaunchProcess) -> list[int]:
-    pids: list[int] = []
-    for port in getattr(process, "ports", ()):
-        pids.extend(_pids_for_port(port))
-    return sorted(set(pid for pid in pids if _pid_alive(pid)))
-
-
-def _parse_etime_seconds(value: str) -> int:
-    value = value.strip()
-    if not value:
-        return 0
-    days = 0
-    if "-" in value:
-        day_text, value = value.split("-", 1)
-        try:
-            days = int(day_text)
-        except ValueError:
-            days = 0
-    parts = [int(part) for part in value.split(":") if part.isdigit()]
-    if len(parts) == 3:
-        hours, minutes, seconds = parts
-    elif len(parts) == 2:
-        hours, minutes, seconds = 0, parts[0], parts[1]
-    elif len(parts) == 1:
-        hours, minutes, seconds = 0, 0, parts[0]
-    else:
-        hours, minutes, seconds = 0, 0, 0
-    return days * 86400 + hours * 3600 + minutes * 60 + seconds
-
-
-def _process_resource_snapshot() -> dict[int, dict[str, Any]]:
-    try:
-        result = subprocess.run(
-            ["/bin/ps", "-axo", "pid=,ppid=,%cpu=,rss=,etime=,command="],
-            capture_output=True,
-            text=True,
-            timeout=1.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    if result.returncode not in {0, 1}:
-        return {}
-    rows: dict[int, dict[str, Any]] = {}
-    for line in result.stdout.splitlines():
-        parts = line.strip().split(None, 5)
-        if len(parts) < 5:
-            continue
-        try:
-            pid = int(parts[0])
-            ppid = int(parts[1])
-            cpu = float(parts[2])
-            rss_kb = int(float(parts[3]))
-        except ValueError:
-            continue
-        rows[pid] = {
-            "pid": pid,
-            "ppid": ppid,
-            "cpu_percent": cpu,
-            "rss_kb": rss_kb,
-            "runtime_seconds": _parse_etime_seconds(parts[4]),
-            "command": parts[5] if len(parts) > 5 else "",
-        }
-    return rows
-
-
-def _descendant_pids(root_pids: set[int], process_rows: dict[int, dict[str, Any]]) -> set[int]:
-    selected = {pid for pid in root_pids if pid in process_rows}
-    changed = True
-    while changed:
-        changed = False
-        for pid, row in process_rows.items():
-            if pid in selected:
-                continue
-            if row.get("ppid") in selected:
-                selected.add(pid)
-                changed = True
-    return selected
-
-
-def _format_duration(seconds: int) -> str:
-    seconds = max(0, int(seconds or 0))
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes = seconds // 60
-    if minutes < 60:
-        return f"{minutes}m"
-    hours = minutes // 60
-    if hours < 24:
-        return f"{hours}h"
-    days = hours // 24
-    return f"{days}d"
-
-
-def _resource_pressure_level(cpu_percent: float, memory_mb: float, runtime_seconds: int) -> str:
-    if cpu_percent >= 50.0 or memory_mb >= 1500.0:
-        return "high"
-    if cpu_percent >= 15.0 or memory_mb >= 700.0 or runtime_seconds >= 4 * 3600:
-        return "medium"
-    return "low"
-
-
-def _app_resource_item(app: AppLauncher, process_rows: dict[int, dict[str, Any]]) -> dict[str, Any]:
-    root_pids: set[int] = set()
-    for process in app.processes:
-        pid = _read_pid(_pid_file(app, process))
-        if pid:
-            root_pids.add(pid)
-        root_pids.update(_process_port_pids(process))
-    pids = _descendant_pids(root_pids, process_rows)
-    rows = [process_rows[pid] for pid in sorted(pids) if pid in process_rows]
-    cpu_percent = round(sum(float(row.get("cpu_percent", 0.0)) for row in rows), 1)
-    memory_mb = round(sum(int(row.get("rss_kb", 0)) for row in rows) / 1024, 1)
-    runtime_seconds = max((int(row.get("runtime_seconds", 0)) for row in rows), default=0)
-    policy = _resource_policy(app.slug)
-    mode = str(policy.get("mode", "monitor"))
-    return {
-        "name": app.name,
-        "slug": app.slug,
-        "running": bool(rows),
-        "pids": sorted(pids),
-        "process_count": len(rows),
-        "cpu_percent": cpu_percent,
-        "memory_mb": memory_mb,
-        "runtime_seconds": runtime_seconds,
-        "runtime_label": _format_duration(runtime_seconds),
-        "pressure_level": _resource_pressure_level(cpu_percent, memory_mb, runtime_seconds),
-        "policy": {
-            "mode": mode,
-            "label": policy.get("label", "Protected workload" if mode == "protected" else "Local app"),
-        },
-        "protected": bool(rows and mode == "protected"),
-        "stop_api": f"/api/apps/{app.slug}/stop",
-    }
-
-
-def _resource_advisor_payload() -> dict[str, Any]:
-    process_rows = _process_resource_snapshot()
-    items = [_app_resource_item(app, process_rows) for app in _catalog()]
-    running = [item for item in items if item["running"]]
-    protected = [item for item in running if item["protected"]]
-    items.sort(key=lambda item: (not item["running"], -item["cpu_percent"], -item["memory_mb"], item["name"]))
-    return {
-        "summary": {
-            "running": len(running),
-            "protected": len(protected),
-            "cpu_percent": round(sum(item["cpu_percent"] for item in running), 1),
-            "memory_mb": round(sum(item["memory_mb"] for item in running), 1),
-        },
-        "items": items,
-    }
-
-
-def _stop_target_pids(process: LaunchProcess, pid: int | None) -> list[int]:
-    pids = set(_process_port_pids(process))
-    if pid:
-        pids.add(pid)
-    # Kill the group leader too; npm/Vite often exposes a child as the port owner.
-    for item in list(pids):
-        pgid = _pid_group_id(item)
-        if pgid:
-            pids.add(pgid)
-    return sorted(item for item in pids if _pid_alive(item))
 
 
 def _item_state_dir(slug: str) -> Path:
     safe_slug = "".join(char for char in slug if char.isalnum() or char in {"-", "_"}).strip("-_") or "unknown"
     target = UI_STATE_DIR / "items" / safe_slug
-    target.mkdir(parents=True, exist_ok=True)
     return target
 
 
@@ -869,10 +470,7 @@ def _read_item_state(slug: str) -> dict[str, Any]:
 
 
 def _write_item_state(slug: str, state: dict[str, Any]) -> None:
-    path = _item_state_file(slug)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    atomic_json(_item_state_file(slug), state, sort_keys=True)
 
 
 def _utc_stamp(epoch: int | None = None) -> str:
@@ -1033,43 +631,22 @@ def _launcher_log(app: AppLauncher) -> Path:
     return _app_state_dir(app) / "launcher.log"
 
 
+def _pid_file_running(app: AppLauncher, process: LaunchProcess) -> bool:
+    return runtime_processes.pid_file_running(_pid_file(app, process))
+
+
 def _process_running(app: AppLauncher, process: LaunchProcess) -> bool:
-    pid = _read_pid(_pid_file(app, process))
-    if pid is None:
-        # A bare port owner is only treated as this app when the app URL is healthy.
-        # Otherwise it is a port conflict, not a successful launch.
-        runtime_url = _effective_app_url(app)
-        return bool(_process_port_pids(process)) and _status_url(
-            _app_health_url(app, runtime_url),
-            timeout=0.08,
-        )
-    if _pid_alive(pid):
+    if _pid_file_running(app, process):
         return True
-    try:
-        _pid_file(app, process).unlink()
-    except OSError:
-        pass
+    # A bare port owner only counts when the app URL is healthy.
     runtime_url = _effective_app_url(app)
     return bool(_process_port_pids(process)) and _status_url(
-        _app_health_url(app, runtime_url),
-        timeout=0.08,
+        _app_health_url(app, runtime_url), timeout=0.08,
     )
 
 
-def _pid_file_running(app: AppLauncher, process: LaunchProcess) -> bool:
-    pid = _read_pid(_pid_file(app, process))
-    if pid is None:
-        return False
-    if _pid_alive(pid):
-        return True
-    try:
-        _pid_file(app, process).unlink()
-    except OSError:
-        pass
-    return False
-
-
 def _app_status(app: AppLauncher) -> dict[str, Any]:
+    """Active readiness check for an explicit launch or status request."""
     runtime_url = _effective_app_url(app)
     history = _runtime_state(app.slug)
     dynamic_port_map = {
@@ -1077,11 +654,14 @@ def _app_status(app: AppLauncher) -> dict[str, Any]:
         for item in history.get("dynamic_ports", [])
         if isinstance(item, dict) and isinstance(item.get("from"), int) and isinstance(item.get("to"), int)
     }
+    runtime_health_url = _app_health_url(app, runtime_url)
+    ready, failure = _probe_url(runtime_health_url, timeout=0.5)
     processes = []
     for process in app.processes:
-        running = _process_running(app, process)
-        pid = _read_pid(_pid_file(app, process)) if running else None
-        port_pids = _process_port_pids(process) if running else []
+        managed = _pid_file_running(app, process)
+        pid = _read_pid(_pid_file(app, process)) if managed else None
+        port_pids = _process_port_pids(process) if managed or ready else []
+        running = managed or bool(port_pids)
         if pid is None and port_pids:
             pid = port_pids[0]
         display_ports = [dynamic_port_map.get(port, port) for port in getattr(process, "ports", ())]
@@ -1097,22 +677,15 @@ def _app_status(app: AppLauncher) -> dict[str, Any]:
                 "configured_ports": list(getattr(process, "ports", ())),
             }
         )
-    runtime_health_url = _app_health_url(app, runtime_url)
-    ready = _status_url(runtime_health_url)
-    listening = _port_listening(runtime_url)
-    configured_listening = _port_listening(app.url)
+    listening = ready or bool(failure) or _port_listening(runtime_url)
     any_process_running = any(item["running"] for item in processes)
     diagnostic = ""
     suggestions: list[str] = []
     if listening and not ready:
-        diagnostic = _permission_diagnostic(app) or _url_failure_diagnostic(runtime_health_url)
+        diagnostic = _permission_diagnostic(app) or failure
     elif any_process_running and not ready:
         diagnostic = "Some processes are running, but the app URL is not ready. Stop and reopen this app after checking its logs."
         suggestions = ["Open logs for this app and look for dependency, build, or permission errors."]
-    elif configured_listening and not ready and runtime_url == app.url:
-        owners = _describe_port_owners(_url_host_port(app.url)[1]) if _url_host_port(app.url) else "another process"
-        diagnostic = f"Configured app port is occupied but did not return a healthy app response ({owners})."
-        suggestions = ["Stop the conflicting process or relaunch this app so Project Studio can choose a fallback port."]
     elif (
         not ready
         and history.get("last_launch_at", 0) > history.get("last_stop_at", 0)
@@ -1134,60 +707,127 @@ def _app_status(app: AppLauncher) -> dict[str, Any]:
         "note": app.note,
         "ready": ready,
         "running": any_process_running or listening,
+        "blocked": failure == _FOLDER_DENIED,
         "listening": listening,
         "diagnostic": diagnostic,
         "suggestions": [] if ready else (suggestions or history.get("last_launch_suggestions", [])),
         "processes": processes,
         "history": history,
-        "setup": _app_setup_health(app),
     }
 
 
-def _start_process(app: AppLauncher, process: LaunchProcess) -> bool:
+def _local_preview(app, process, record, root, manifest):
+    """Recognize a verified Studio wrapper for an explicitly local preview only."""
+    if (record.get('toolchain') != 'studio' or record.get('kind') != 'dev-server'
+            or root != process.repo or str(root) != record.get('root')
+            or str(root / '.studio-secrets.json') not in record.get('dependencies', {})
+            or process not in app.processes):
+        return False
+    profiles = manifest.get('profiles')
+    local = manifest.get('local_profiles')
+    if (not isinstance(profiles, dict) or not isinstance(local, list)
+            or not all(isinstance(name, str) for name in local) or local.count('preview') != 1):
+        return False
+    # A bundled interpreter may replace the developer's virtual environment.
+    # Both declarations must select the same single mode. Never infer it from
+    # the card name, a substring, a shell pipeline or a failed vault request.
+    preview = profiles.get('preview')
+    if (not isinstance(preview, list) or len(preview) != 1 or not isinstance(preview[0], list)
+            or len(preview[0]) != 3 or preview[0][:2] != ['/bin/bash', '-c']
+            or not isinstance(preview[0][2], str)
+            or not re.fullmatch(r'(?:\.venv/bin/)?python3? (?:[\w-]+/)*[\w-]+\.py --preview', preview[0][2])):
+        return False
+    match = re.fullmatch(
+        r'(?:export (?:(?:ASTRO_TELEMETRY_DISABLED|NEXT_TELEMETRY_DISABLED|PYTHONDONTWRITEBYTECODE)=1 )+&& )?'
+        + re.escape(app.slug) + r' "\$STUDIO_TOOLS/([\w-]+\.py)" --preview'
+        r'((?: --[a-z-]+-port [1-9][0-9]{0,4})*)', process.command)
+    if not match:
+        return False
+    flags = match[2].split()
+    ports = [int(port) for port in flags[1::2]]
+    if len(set(flags[::2])) != len(ports) or sorted(ports) != sorted(process.ports):
+        return False
+    tools = discovery.tools()
+    runner = tools / 'bin' / app.slug
+    script = tools / match[1]
+    return (runner.is_file() and runner.resolve() == runner and os.access(runner, os.X_OK)
+            and script.is_file() and script.resolve() == script)
+
+
+def _start_process(app: AppLauncher, process: LaunchProcess, *, folder_checked: bool = False) -> bool:
     if _pid_file_running(app, process):
         return False
-    if not process.repo.exists():
-        _launcher_log(app).write_text(f"Missing repo for {process.name}: {process.repo}\n", encoding="utf-8")
-        return False
-    access_error = _repo_access_error(process.repo)
+    # Immediate starts just checked this folder in _prepare_launch_process.
+    # Delayed and standalone starts need a fresh check.
+    access_error = None if folder_checked else _repo_access_error(process.repo)
     if access_error:
         with _launcher_log(app).open("a", encoding="utf-8") as fh:
             fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Cannot start {process.name}: {access_error}\n")
         return False
-    state_dir = _app_state_dir(app)
     log_path = _log_file(app, process)
-    env = os.environ.copy()
-    env["PATH"] = f"{LOCAL_PATH}:{env.get('PATH', '')}"
+    try:
+        record = discovery.verified(app.slug)
+        if record and _find_app(app.slug) != app:
+            return False
+    except ValueError:
+        return False
+    env = discovery.environment(record.get('toolchain','studio'))
+    if not record:
+        env["PATH"] = f"{discovery.tools()}/bin:{LOCAL_PATH}:{env['PATH']}"
     launch_args = ["/bin/bash", "-c", process.command]
     # A linked project uses the same development-only runner as Codex and Claude.
     from studio_cli import find_manifest
     try:
-        find_manifest(process.repo)
+        root, manifest = find_manifest(process.repo)
     except studio_credentials.CredentialError as exc:
         if any((folder / '.studio-secrets.json').exists() for folder in (process.repo, *process.repo.parents)):
             with log_path.open('a', encoding='utf-8') as log:
                 log.write(str(exc) + '\n')
             return False
     else:
-        launch_args = cli_command() + ["_run", "--", *launch_args]
-    with log_path.open("a", encoding="utf-8") as log:
-        log.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting {process.name}: {process.command}\n")
-        log.flush()
-        proc = subprocess.Popen(
-            launch_args,
-            cwd=str(process.repo),
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        if not _local_preview(app, process, record, root, manifest):
+            launch_args = cli_command() + ["_run", "--", *launch_args]
+    proc = runtime_processes.spawn(process, launch_args, env, log_path)
+    _children[(app.slug, process.name)] = proc
     _pid_file(app, process).write_text(f"{proc.pid}\n", encoding="utf-8")
     with _launcher_log(app).open("a", encoding="utf-8") as fh:
         fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Started {process.name} pid={proc.pid}\n")
     return True
 
 
-def _start_app(app: AppLauncher) -> dict[str, Any]:
+# A live child handle proves ownership. Never infer it from a listening port.
+_children = {}
+_app_locks = {}
+
+
+def _start_app(app: AppLauncher, *, restart=False) -> dict[str, Any]:
+    lock = _app_locks.setdefault(app.slug, threading.Lock())
+    if not lock.acquire(False):
+        return dict(blocked=True, diagnostic='Another action is in progress.')
+    try:
+        if restart:
+            discovery.verified(app.slug)
+            deadline = runtime_processes.stop_for_restart(app, _children)
+            while _port_listening(_effective_app_url(app)):
+                if time.monotonic() >= deadline:
+                    raise ValueError('The port is still busy. Check the app logs.')
+                time.sleep(.1)
+        return _launch_app(app)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return dict(blocked=True, diagnostic=str(exc))
+    finally:
+        lock.release()
+
+
+def _launch_app(app: AppLauncher) -> dict[str, Any]:
+    try:
+        record = discovery.prepare_launch(app.slug)
+    except (ValueError,OSError,subprocess.SubprocessError) as error:
+        return {**_default_status(app), 'ready': False, 'blocked': True, 'diagnostic': str(error)}
+    if record.get('kind') in ('script','desktop') and app.url=='http://127.0.0.1:1/':
+        started = [p.name for p in app.processes if _start_process(app,p)]
+        return {**_default_status(app), 'standalone':True, 'started':started,
+                'diagnostic':'Started '+', '.join(started) if started else 'Already running or unavailable. Check logs.'}
     started: list[str] = []
     immediate_starts: list[LaunchProcess] = []
     blockers: list[str] = []
@@ -1196,7 +836,10 @@ def _start_app(app: AppLauncher) -> dict[str, Any]:
     dynamic_ports: list[dict[str, int]] = []
     runtime_url = _effective_app_url(app)
 
-    if _status_url(_app_health_url(app, runtime_url), timeout=0.12):
+    already_ready, failure = _probe_url(_app_health_url(app, runtime_url), timeout=0.5)
+    if failure == _FOLDER_DENIED:
+        return {**_default_status(app), "blocked": True, "diagnostic": failure}
+    if already_ready:
         started.append("existing healthy server")
     else:
         for process in app.processes:
@@ -1226,7 +869,7 @@ def _start_app(app: AppLauncher) -> dict[str, Any]:
                 threading.Timer(prepared_process.delay_seconds, _start_process, args=(app, prepared_process)).start()
                 started.append(f"{prepared_process.name} scheduled")
                 continue
-            if _start_process(app, prepared_process):
+            if _start_process(app, prepared_process, folder_checked=True):
                 started.append(prepared_process.name)
                 immediate_starts.append(prepared_process)
             elif not _process_running(app, prepared_process):
@@ -1244,11 +887,12 @@ def _start_app(app: AppLauncher) -> dict[str, Any]:
     if immediate_starts:
         settle_deadline = time.monotonic() + 3.0
         while time.monotonic() < settle_deadline:
-            if _status_url(_app_health_url(app, runtime_url), timeout=0.12):
+            # Wait for a listener without repeatedly requesting a compiling page.
+            if _port_listening(runtime_url):
                 break
             if not any(_pid_file_running(app, process) for process in immediate_starts):
                 break
-            time.sleep(0.1)
+            time.sleep(0.25)
 
     # The loading page continues polling if a surviving server is still warming up.
     status = _default_status(app)
@@ -1257,8 +901,13 @@ def _start_app(app: AppLauncher) -> dict[str, Any]:
     status["configured_url"] = app.url
     status["health_url"] = _app_health_url(app, runtime_url)
     status["configured_health_url"] = _app_health_url(app, app.url)
-    status["ready"] = _status_url(status["health_url"], timeout=0.12)
     status["listening"] = _port_listening(runtime_url, timeout=0.08)
+    status["ready"] = already_ready
+    if not already_ready and status["listening"]:
+        status["ready"], failure = _probe_url(status["health_url"], timeout=2.5)
+        if failure == _FOLDER_DENIED:
+            status["blocked"] = True
+            blockers.append(failure)
     status["running"] = status["listening"] or any(
         _process_running(app, process) for process in app.processes
     )
@@ -1278,7 +927,7 @@ def _start_app(app: AppLauncher) -> dict[str, Any]:
             _pid_file_running(app, process) for process in immediate_starts
         )
         if not still_warming:
-            runtime_diagnostic = _permission_diagnostic(app) or _url_failure_diagnostic(status["health_url"])
+            runtime_diagnostic = _permission_diagnostic(app) or failure
     status["diagnostic"] = "; ".join(blockers) or runtime_diagnostic
     if status["diagnostic"] and not suggestions:
         suggestions = [
@@ -1314,67 +963,15 @@ def _start_app(app: AppLauncher) -> dict[str, Any]:
         },
     )
     status["history"] = _runtime_state(app.slug)
-    status["setup"] = _app_setup_health(app)
     with _STATUS_CACHE_LOCK:
         _STATUS_CACHE[app.slug] = (time.monotonic(), status)
     return status
 
-def _stop_process(app: AppLauncher, process: LaunchProcess) -> dict[str, Any]:
-    pid_path = _pid_file(app, process)
-    pid = _read_pid(pid_path)
-    pids = _stop_target_pids(process, pid)
-    result: dict[str, Any] = {"name": process.name, "pid": pid, "pids": pids, "stopped": False, "message": "Not running"}
-    if not pids:
-        return result
-
-    def send(target_pid: int, sig: int) -> None:
-        pgid = _pid_group_id(target_pid)
-        try:
-            if pgid:
-                os.killpg(pgid, sig)
-            else:
-                os.kill(target_pid, sig)
-        except ProcessLookupError:
-            if _pid_alive(target_pid):
-                os.kill(target_pid, sig)
-                return
-            raise
-        except OSError:
-            os.kill(target_pid, sig)
-
-    try:
-        for target_pid in pids:
-            if _pid_alive(target_pid):
-                send(target_pid, signal.SIGTERM)
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            if not _process_port_pids(process) and all(not _pid_alive(target_pid) for target_pid in pids):
-                break
-            time.sleep(0.08)
-        for target_pid in pids:
-            if _pid_alive(target_pid):
-                send(target_pid, signal.SIGKILL)
-        for target_pid in _process_port_pids(process):
-            send(target_pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError as exc:
-        result["message"] = f"Stop failed: {exc}"
-    else:
-        result["stopped"] = True
-        result["message"] = "Stopped"
-
-    try:
-        pid_path.unlink()
-    except OSError:
-        pass
-    with _launcher_log(app).open("a", encoding="utf-8") as fh:
-        fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Stop {process.name} pids={pids}: {result['message']}\n")
-    return result
-
-
 def _stop_app(app: AppLauncher) -> dict[str, Any]:
-    processes = [_stop_process(app, process) for process in app.processes]
+    processes = [
+        runtime_processes.stop_process(process, _pid_file(app, process), _launcher_log(app))
+        for process in app.processes
+    ]
     deadline = time.monotonic() + 1.2
     while time.monotonic() < deadline and _port_listening(app.url, timeout=0.04):
         time.sleep(0.08)
@@ -1407,7 +1004,6 @@ def _stop_app(app: AppLauncher) -> dict[str, Any]:
         details={"stopped": processes, "ready": status["ready"], "running": status["running"], "listening": status["listening"]},
     )
     status["history"] = _runtime_state(app.slug)
-    status["setup"] = _app_setup_health(app)
     with _STATUS_CACHE_LOCK:
         _STATUS_CACHE[app.slug] = (time.monotonic(), status)
     return status
@@ -1446,9 +1042,9 @@ def _catalog() -> tuple[AppLauncher, ...]:
 
 
 def _default_status(app: AppLauncher) -> dict[str, Any]:
-    runtime_url = _effective_app_url(app)
+    runtime_url = app.url
     runtime_health_url = _app_health_url(app, runtime_url)
-    listening = _port_listening(runtime_url)
+    listening = False
     return {
         "name": app.name,
         "slug": app.slug,
@@ -1459,64 +1055,53 @@ def _default_status(app: AppLauncher) -> dict[str, Any]:
         "configured_health_url": _app_health_url(app, app.url),
         "note": app.note,
         "ready": False,
-        "running": any(_pid_file_running(app, process) for process in app.processes) or listening,
+        "running": False,
         "listening": listening,
         "diagnostic": "",
         "suggestions": [],
         "processes": [],
         "history": _runtime_state(app.slug),
-        "setup": _app_setup_health(app),
+        "unchecked": True,
     }
 
 
-def _cached_status(app: AppLauncher) -> dict[str, Any]:
-    now = time.monotonic()
-    with _STATUS_CACHE_LOCK:
-        cached = _STATUS_CACHE.get(app.slug)
-        if cached and now - cached[0] < STATUS_CACHE_TTL_SECONDS:
-            return cached[1]
-    _refresh_status_background(app)
-    with _STATUS_CACHE_LOCK:
-        cached = _STATUS_CACHE.get(app.slug)
-        if cached:
-            return cached[1]
-    return _default_status(app)
-
-
-def _refresh_status_background(app: AppLauncher) -> None:
-    now = time.monotonic()
-    with _STATUS_CACHE_LOCK:
-        cached = _STATUS_CACHE.get(app.slug)
-        if cached and now - cached[0] < STATUS_CACHE_TTL_SECONDS:
-            return
-        if app.slug in _STATUS_REFRESHING:
-            return
-        _STATUS_REFRESHING.add(app.slug)
-
-    def worker() -> None:
-        try:
-            status = _app_status(app)
-            with _STATUS_CACHE_LOCK:
-                _STATUS_CACHE[app.slug] = (time.monotonic(), status)
-        finally:
-            with _STATUS_CACHE_LOCK:
-                _STATUS_REFRESHING.discard(app.slug)
-
-    threading.Thread(target=worker, name=f"launcher-status-{app.slug}", daemon=True).start()
-
-
-def _refresh_all_status_background() -> None:
-    for app in _catalog():
-        _refresh_status_background(app)
-
-
-def _cached_catalog_statuses_fast() -> list[dict[str, Any]]:
-    _refresh_all_status_background()
-    return [_cached_status(app) for app in _catalog()]
+def _app_activity(app: AppLauncher) -> dict[str, Any]:
+    """Passive cards must not wake other servers or make them read Documents."""
+    status = _default_status(app)
+    managed = any(_pid_file_running(app, process) for process in app.processes)
+    history = status["history"]
+    endpoint = _url_host_port(app.url)
+    # A listener alone does not prove that this is the registered app.
+    other = bool(not managed and endpoint and endpoint[1] != 1 and _pids_for_port(endpoint[1]))
+    status.update(passive=True, unchecked=False, running=managed, listening=other)
+    if (not managed and not other and not history.get("last_launch_ok", True)
+            and history.get("last_launch_at", 0) > history.get("last_stop_at", 0)):
+        status["diagnostic"] = history.get("last_launch_diagnostic", "")
+        status["suggestions"] = history.get("last_launch_suggestions", [])
+    return status
 
 
 def _cached_catalog_statuses() -> list[dict[str, Any]]:
-    return _cached_catalog_statuses_fast()
+    # Only the explicit bulk API uses this path. Avoid a thread per launcher.
+    apps=list(_catalog())
+    with _STATUS_CACHE_LOCK:
+        cached=dict(_STATUS_CACHE)
+    stale=[a for a in apps if a.slug not in cached or
+           time.monotonic()-cached[a.slug][0]>=STATUS_CACHE_TTL_SECONDS]
+    if stale and _CATALOG_REFRESH.acquire(blocking=False):
+        def refresh():
+            try:
+                for app in stale:
+                    try:
+                        status=_app_status(app)
+                    except (ValueError,OSError,subprocess.SubprocessError):
+                        continue
+                    with _STATUS_CACHE_LOCK:
+                        _STATUS_CACHE[app.slug]=(time.monotonic(),status)
+            finally:
+                _CATALOG_REFRESH.release()
+        threading.Thread(target=refresh,name='launcher-catalog',daemon=True).start()
+    return [cached[a.slug][1] if a.slug in cached else _default_status(a) for a in apps]
 
 
 def _static_link_status(link: StaticLink) -> dict[str, Any]:
@@ -1530,7 +1115,6 @@ def _static_link_status(link: StaticLink) -> dict[str, Any]:
         "static": True,
         "processes": [],
         "history": _runtime_state(link.slug),
-        "setup": _static_setup_health(link.slug),
     }
 
 
@@ -1553,7 +1137,7 @@ def _launcher_registry_items() -> list[dict[str, Any]]:
                 "history": _runtime_state(app.slug),
                 "setup": _app_setup_health(app),
                 "versions": [dict(item) for item in _app_version_options(app.slug)],
-                "default_version": APP_DEFAULT_VERSIONS.get(app.slug, ""),
+                "default_version": _metadata('APP_DEFAULT_VERSIONS').get(app.slug, ""),
                 "processes": [
                     {
                         "name": process.name,
@@ -1606,7 +1190,7 @@ def _launcher_registry_items() -> list[dict[str, Any]]:
 def _configured_asset_paths(slug: str) -> dict[str, str]:
     return {
         key: value
-        for key, value in CARD_ASSETS.get(slug, {}).items()
+        for key, value in _metadata('CARD_ASSETS').get(slug, {}).items()
         if value and not value.startswith(("http://", "https://"))
     }
 
@@ -1624,7 +1208,7 @@ def _card_asset_summary(slug: str) -> dict[str, Any]:
     }
 
 
-def _project_studio_validation(items: list[dict[str, Any]]) -> dict[str, list[str]]:
+def _registry_validation(items: list[dict[str, Any]]) -> dict[str, list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     seen: dict[str, str] = {}
@@ -1636,27 +1220,6 @@ def _project_studio_validation(items: list[dict[str, Any]]) -> dict[str, list[st
         if slug in seen:
             errors.append(f"{slug}: duplicate slug used by {seen[slug]} and {item.get('kind', 'unknown')}")
         seen[slug] = str(item.get("kind", "unknown"))
-        if not _card_reference_url(slug, "doc"):
-            warnings.append(f"{slug}: no Project Studio card README found in assets/docs")
-        for missing in item.get("assets", {}).get("configured_missing", []):
-            warnings.append(f"{slug}: configured asset missing: {missing}")
-        if item.get("kind") in {"local_app", "static_link", "planned"}:
-            preview_count = len(item.get("assets", {}).get("preview_images", []))
-            if preview_count < 3:
-                warnings.append(f"{slug}: only {preview_count} card/detail preview image(s) configured")
-            if slug not in PORTFOLIO_COPY:
-                warnings.append(f"{slug}: no portfolio presentation copy configured")
-        for process in item.get("processes", []):
-            # Missing app repos should not prevent Project Studio itself from opening.
-            # They are surfaced as per-app setup issues and launcher warnings instead.
-            if not process.get("repo_exists"):
-                warnings.append(f"{slug}/{process.get('name', 'process')}: missing repo {process.get('repo')}")
-            if not process.get("command"):
-                warnings.append(f"{slug}/{process.get('name', 'process')}: missing launch command")
-            command = str(process.get("command") or "")
-            for port in process.get("ports", []):
-                if str(port) not in command:
-                    warnings.append(f"{slug}/{process.get('name', 'process')}: port {port} is declared but not explicit in launch command")
     template_ids: set[str] = set()
     for template in PORTFOLIO_TEMPLATES:
         template_id = str(template.get("id", ""))
@@ -1671,16 +1234,55 @@ def _project_studio_validation(items: list[dict[str, Any]]) -> dict[str, list[st
     return {"errors": sorted(errors), "warnings": sorted(warnings)}
 
 
+def _startup_validation() -> dict[str, list[str]]:
+    """Validate definitions and Studio assets before binding, without probing project folders."""
+    items = [
+        {"kind": kind, "name": item.name, "slug": item.slug}
+        for kind, entries in (("local_app", _catalog()), ("static_link", _static_links()),
+                              ("planned", _placeholder_tools()))
+        for item in entries
+    ]
+    return _registry_validation(items)
+
+
+def _project_studio_validation(items: list[dict[str, Any]]) -> dict[str, list[str]]:
+    validation = _registry_validation(items)
+    warnings = validation["warnings"]
+    presentation = portfolio_copy(_user_catalog["metadata"])
+    for item in items:
+        slug = str(item.get("slug", ""))
+        if not slug:
+            continue
+        if not _card_reference_url(slug, "doc"):
+            warnings.append(f"{slug}: no Project Studio card README found in assets/docs")
+        for missing in item.get("assets", {}).get("configured_missing", []):
+            warnings.append(f"{slug}: configured asset missing: {missing}")
+        if item.get("kind") in {"local_app", "static_link", "planned"}:
+            preview_count = len(item.get("assets", {}).get("preview_images", []))
+            if preview_count < 3:
+                warnings.append(f"{slug}: only {preview_count} card/detail preview image(s) configured")
+            if slug not in presentation:
+                warnings.append(f"{slug}: no portfolio presentation copy configured")
+        for process in item.get("processes", []):
+            # Missing app repos should not prevent Project Studio itself from opening.
+            # They are surfaced as per-app setup issues and launcher warnings instead.
+            if not process.get("repo_exists"):
+                warnings.append(f"{slug}/{process.get('name', 'process')}: missing repo {process.get('repo')}")
+            if not process.get("command"):
+                warnings.append(f"{slug}/{process.get('name', 'process')}: missing launch command")
+            command = str(process.get("command") or "")
+            for port in process.get("ports", []):
+                if str(port) not in command:
+                    warnings.append(f"{slug}/{process.get('name', 'process')}: port {port} is declared but not explicit in launch command")
+    warnings.sort()
+    return validation
+
+
 def _static_ui_asset_validation() -> dict[str, list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
-    required = {
-        "studio.css": "css",
-        "studio.js": "js",
-        "portfolio.css": "css",
-        "portfolio.js": "js",
-    }
-    for relative_path, kind in required.items():
+    for relative_path in (*rendering.STYLESHEETS, *rendering.SCRIPTS):
+        kind = Path(relative_path).suffix[1:]
         path = PROJECT_STUDIO_ASSETS / relative_path
         if not path.is_file():
             errors.append(f"Project Studio UI asset missing: {relative_path}")
@@ -1699,7 +1301,7 @@ def _static_ui_asset_validation() -> dict[str, list[str]]:
             if text.count("{") != text.count("}"):
                 errors.append(f"Project Studio CSS has unbalanced braces: {relative_path}")
         elif kind == "js":
-            node = shutil.which("node")
+            node = shutil.which("node",path=discovery.environment()["PATH"])
             if not node:
                 warnings.append(f"Cannot parse-check {relative_path}: node is not on PATH")
                 continue
@@ -1744,7 +1346,7 @@ def _project_studio_manifest() -> dict[str, Any]:
         },
         "resource_policies": {
             "default": DEFAULT_RESOURCE_POLICY,
-            "apps": RESOURCE_POLICIES,
+            "apps": _metadata('RESOURCE_POLICIES'),
         },
         "validation": validation,
     }
@@ -1783,35 +1385,96 @@ def _find_static_link(slug: str) -> StaticLink | None:
     return next((link for link in _static_links() if link.slug == slug), None)
 
 
-def _query_flag(path: str, name: str) -> bool:
-    value = parse_qs(urlparse(path).query).get(name, ["0"])[0].strip().lower()
-    return value in {"1", "true", "yes", "on"}
+@lru_cache(maxsize=1)
+def _revision_for_file(signature):
+    return discovery.digest(catalog())
 
 
-def _query_value(path: str, name: str, default: str = "") -> str:
-    return parse_qs(urlparse(path).query).get(name, [default])[0].strip()
-
-
-def _json_response(handler: BaseHTTPRequestHandler, payload: Any, status: int = 200) -> None:
-    body = json.dumps(payload, indent=2).encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("content-type", "application/json; charset=utf-8")
-    handler.send_header("cache-control", "no-store")
-    handler.send_header("content-length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
-
+def _catalog_revision():
+    try:
+        st=discovery.catalog_path().stat()
+        signature=(st.st_ino,st.st_mtime_ns,st.st_size)
+    except FileNotFoundError:
+        signature=None
+    return _revision_for_file(signature)
 
 
 def _reload_catalog():
-    current = catalog()
-    if current == _user_catalog:
-        return
-    with _ITEM_STATE_LOCK:
-        _user_catalog.clear(); _user_catalog.update(current)
-        for name in ('CARD_ASSETS', 'CARD_GROUPS', 'CARD_TAGS', 'APP_VERSION_OPTIONS',
-                     'APP_DEFAULT_VERSIONS', 'RESOURCE_POLICIES', 'PORTFOLIO_COPY', 'TAG_FILTERS'):
-            globals()[name] = current['metadata'].get(name, [] if name == 'TAG_FILTERS' else {})
+    global _user_catalog, PORTFOLIO_COPY
+    # Serialize reads as well as publication so a slow older read cannot win.
+    with _CATALOG_LOCK:
+        current = catalog()
+        if current == _user_catalog:
+            return
+        presentation = deployments.presentation(current['metadata'])
+        with _STATUS_CACHE_LOCK:
+            _user_catalog = current
+            PORTFOLIO_COPY = presentation
+            _STATUS_CACHE.clear()
+
+
+def _media_root():
+    return preview_root()
+
+
+def _media_stamp():
+    # Poll the publisher's private receipt, never the gallery in Documents.
+    try:
+        media = discovery.catalog_path().with_name('media-revision.json').stat().st_mtime_ns
+    except OSError:
+        media = 0
+    launches = deployments.stamp()
+    return f'{media}-{launches}' if launches else str(media)
+
+
+def _gallery_details():
+    """Read presentation defaults only when artwork or details are requested."""
+    registered = {item["slug"] for kind in ("apps", "links", "planned") for item in _user_catalog[kind]}
+    try:
+        with os.scandir(_media_root()) as entries:
+            folders = {entry.name for entry in entries
+                       if entry.name in registered and entry.is_dir(follow_symlinks=False)}
+    except OSError:
+        folders = set()
+    copy = portfolio_copy(_user_catalog["metadata"], root=_media_root())
+    return {slug: dict(curated=slug in folders, **{
+        key: copy[slug][key] for key in ("headline", "summary", "description", "role")
+        if isinstance(copy.get(slug, {}).get(key), str) and copy[slug][key]
+    }) for slug in registered}
+
+
+def _project_covers():
+    """Only Portfolio needs the mapping from gallery manifests to whole projects."""
+    from app.checks import _media_index
+    from app.profiles import project_entries
+    try:
+        entries = project_entries(project_directory.read_state(), _user_catalog["apps"], media=_media_index(_media_root())[1])
+        return {row["slug"]: row["coverId"] for row in entries if row.get("coverId")}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def _media_file(slug, name):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,99}',slug) or name not in ('card.jpg','cover.jpg'):
+        return None
+    if not any(item['slug']==slug for group in ('apps','links','planned') for item in _user_catalog[group]):
+        # Non-app projects may only serve a cover explicitly tied to a registered identity.
+        if name != 'cover.jpg':
+            return None
+        from app.checks import _read_json
+        try:
+            meta=_read_json(_media_root()/slug/'media.json')
+            if meta.get('id')!=slug or meta.get('project') not in project_directory.read_state().get('projects',{}):
+                return None
+        except (OSError,ValueError,RuntimeError,TypeError):
+            return None
+    path=_media_root()/slug/name
+    try:
+        if path.resolve()==path and path.is_file() and path.stat().st_size<=5_000_000:
+            return path
+    except (OSError,RuntimeError):
+        pass
+    return None
 
 
 def _asset_path(relative):
@@ -1853,12 +1516,12 @@ def _card_asset(slug: str, key: str) -> str:
         extracted = f"screenshots/{slug}.jpg"
         if _asset_exists(extracted):
             return extracted
-    value = CARD_ASSETS.get(slug, {}).get(key, "")
+    value = _metadata('CARD_ASSETS').get(slug, {}).get(key, "")
     return value if _asset_exists(value) else ""
 
 
 def _card_reference_url(slug: str, key: str) -> str:
-    configured = CARD_ASSETS.get(slug, {}).get(key, "")
+    configured = _metadata('CARD_ASSETS').get(slug, {}).get(key, "")
     if configured:
         url = _asset_or_external_url(configured)
         if url:
@@ -1895,7 +1558,7 @@ def _card_photo_assets(slug: str) -> list[str]:
     for viewport in ("desktop", "tablet", "mobile"):
         add(f"portfolio-screenshots/{slug}/{viewport}.png")
 
-    add(CARD_ASSETS.get(slug, {}).get("photo", ""))
+    add(_metadata('CARD_ASSETS').get(slug, {}).get("photo", ""))
     return selected[:4]
 
 
@@ -1906,7 +1569,11 @@ def _card_group(slug: str) -> dict[str, str]:
                 label = item['category'].strip()
                 return {"category": 'custom:' + label if label else 'other',
                         "agency": "none", "label": label or 'Uncategorized'}
-    return CARD_GROUPS.get(slug, {"category": "other", "agency": "none", "label": "Uncategorized"})
+    for item in deployments.extra_links(_user_catalog):
+        if item['slug'] == slug:
+            label = item['category'] or 'Other'
+            return dict(category='custom:' + label, agency='none', label=label)
+    return _metadata('CARD_GROUPS').get(slug, {"category": "other", "agency": "none", "label": "Uncategorized"})
 
 
 def _asset_url_versioned(relative_path: str) -> str:
@@ -1916,27 +1583,6 @@ def _asset_url_versioned(relative_path: str) -> str:
     except (OSError, AttributeError):
         version = int(time.time())
     return f"/project-studio-assets/{relative_path}?v={version}"
-
-
-def _index_preload_links() -> str:
-    assets: list[str] = []
-
-    def add(relative_path: str | None) -> None:
-        if relative_path and _asset_exists(relative_path) and relative_path not in assets:
-            assets.append(relative_path)
-
-    slugs = [app.slug for app in _catalog()]
-    slugs.extend(link.slug for link in _static_links())
-    slugs.extend(tool.slug for tool in _placeholder_tools())
-    # Only prioritize the first visible icons; off-screen previews must not
-    # compete with the styles and scripts needed to display the launcher.
-    for slug in slugs[:6]:
-        add(_card_asset(slug, "icon"))
-
-    return "\n".join(
-        f'  <link rel="preload" as="image" href="{html.escape(_asset_url(asset))}" />'
-        for asset in assets
-    )
 
 
 PORTFOLIO_TEMPLATES: tuple[dict[str, str], ...] = (
@@ -2036,7 +1682,7 @@ PORTFOLIO_DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
-PORTFOLIO_COPY = _user_catalog["metadata"].get("PORTFOLIO_COPY", {})
+PORTFOLIO_COPY = deployments.presentation(_user_catalog["metadata"])
 
 
 def _portfolio_screenshot(slug: str, kind: str) -> str:
@@ -2071,38 +1717,25 @@ def _portfolio_project(
     }
     preview_images = [_asset_url(path) for path in _card_photo_assets(slug)]
     status = "Planned" if planned else ("Hosted" if kind == "External link" else "Local app")
-    default_features = [
-        "Structured local launch workflow",
-        "Polished project surface",
-        "Portfolio-ready documentation",
-    ]
-    default_metrics = [
-        {"value": "1 surface", "label": "Working interface"},
-        {"value": "5/5", "label": "Portfolio readiness target"},
-    ]
     return {
         "id": slug,
         "slug": slug,
         "name": name,
-        "headline": copy.get("headline") or "A focused working interface for structured digital operations.",
-        "summary": copy.get("summary") or note or "Built for fast decisions, clean operations, and focused execution.",
-        "description": copy.get("description")
-        or (
-            "From raw workflow to usable interface, this project is organized as a compact operating layer. "
-            "The portfolio entry uses placeholder narrative where final product notes are still being written."
-        ),
+        "headline": copy.get("headline") or "",
+        "summary": copy.get("summary") or note or "",
+        "description": copy.get("description") or "",
         "category": group["label"],
         "status": copy.get("status") or status,
-        "role": copy.get("role") or "Product design, implementation, and local workflow packaging",
-        "techStack": copy.get("techStack") or ["Local app", "Frontend UI", "Project Studio"],
-        "year": str(copy.get("year") or "2026"),
-        "keyFeatures": copy.get("features") or default_features,
-        "impactMetrics": copy.get("metrics") or default_metrics,
+        "role": copy.get("role") or "",
+        "techStack": copy.get("techStack") or [],
+        "year": str(copy.get("year") or ""),
+        "keyFeatures": copy.get("features") or [],
+        "impactMetrics": copy.get("metrics") or [],
         "screenshots": screenshots,
         "previewImages": preview_images,
         "accentColor": accent,
         "themeMode": copy.get("themeMode") or "dark",
-        "client": copy.get("client") or group["label"],
+        "client": copy.get("client") or "",
         "tags": copy.get("tags") or [group["label"], kind, "Project Studio"],
         "featured": bool(copy.get("featured", False)),
         "displayPriority": int(copy.get("priority") or (order + 20)),
@@ -2113,15 +1746,15 @@ def _portfolio_project(
     }
 
 
-def _portfolio_payload() -> dict[str, Any]:
+def _portfolio_payload(apps, links, tools) -> dict[str, Any]:
     projects: list[dict[str, Any]] = []
-    for index, app in enumerate(_catalog()):
+    for index, app in enumerate(apps):
         repository_path = str(app.processes[0].repo) if app.processes else ""
         projects.append(
             _portfolio_project(
                 slug=app.slug,
                 name=app.name,
-                note=_default_app_note(app),
+                note=app.note,
                 kind="Local app",
                 order=index,
                 live_url=app.url,
@@ -2129,7 +1762,7 @@ def _portfolio_payload() -> dict[str, Any]:
             )
         )
     static_offset = len(projects)
-    for index, link in enumerate(_static_links()):
+    for index, link in enumerate(links):
         projects.append(
             _portfolio_project(
                 slug=link.slug,
@@ -2141,7 +1774,7 @@ def _portfolio_payload() -> dict[str, Any]:
             )
         )
     placeholder_offset = len(projects)
-    for index, tool in enumerate(_placeholder_tools()):
+    for index, tool in enumerate(tools):
         projects.append(
             _portfolio_project(
                 slug=tool.slug,
@@ -2152,6 +1785,11 @@ def _portfolio_payload() -> dict[str, Any]:
                 planned=True,
             )
         )
+    from app.profiles import project_entries
+    try:
+        projects.extend(project_entries(project_directory.read_state(), _user_catalog['apps']))
+    except (OSError, ValueError, KeyError):
+        pass  # Keep the launcher usable when Directory needs repair.
     return {
         "templates": list(PORTFOLIO_TEMPLATES),
         "defaults": PORTFOLIO_DEFAULT_SETTINGS,
@@ -2159,358 +1797,27 @@ def _portfolio_payload() -> dict[str, Any]:
     }
 
 
-def _detail_attrs(
-    *,
-    slug: str,
-    name: str,
-    note: str,
-    kind: str,
-    endpoint: str,
-    launch_url: str,
-    logs_url: str = "",
-    folder_url: str = "",
-    stop_api: str = "",
-    disabled: bool = False,
-    static: bool = False,
-) -> str:
-    group = _card_group(slug)
-    copy = PORTFOLIO_COPY.get(slug, {})
-    photos = [_asset_url(path) for path in _card_photo_assets(slug)]
-    icon_url = _asset_url(_card_asset(slug, "icon"))
-    description = copy.get("description") or (
-        "This project is organized as a working interface inside Project Studio, with local launch controls, "
-        "documentation, status monitoring, and portfolio presentation metadata available from one place."
-    )
-    detail_tags = list(copy.get("tags") or [group["label"], kind, "Project Studio"])
-    seen_tags = {str(item).casefold() for item in detail_tags}
-    for tag_label in _card_tag_labels(slug):
-        if tag_label.casefold() not in seen_tags:
-            detail_tags.append(tag_label)
-            seen_tags.add(tag_label.casefold())
-    attrs = {
-        "data-detail-name": name,
-        "data-detail-note": note,
-        "data-detail-description": description,
-        "data-detail-headline": copy.get("headline") or note,
-        "data-detail-role": copy.get("role") or "Project design, implementation, and local workflow packaging",
-        "data-detail-tags": json.dumps(detail_tags),
-        "data-detail-tech": json.dumps(copy.get("techStack") or ["Local app", "Project Studio"]),
-        "data-detail-photos": json.dumps(photos),
-        "data-detail-icon-url": icon_url,
-        "data-detail-kind": kind,
-        "data-detail-group": group["label"],
-        "data-detail-endpoint": endpoint,
-        "data-detail-launch-url": launch_url,
-        "data-detail-logs-url": logs_url,
-        "data-detail-folder-url": folder_url,
-        "data-detail-stop-api": stop_api,
-        "data-detail-doc-url": _card_reference_url(slug, "doc"),
-        "data-detail-pdf-url": _card_reference_url(slug, "pdf"),
-        "data-detail-static": str(static).lower(),
-        "data-detail-disabled": str(disabled).lower(),
-        "data-detail-versions": json.dumps(_app_version_options(slug)),
-        "data-detail-default-version": APP_DEFAULT_VERSIONS.get(slug, ""),
-    }
-    return " ".join(f'{key}="{html.escape(value)}"' for key, value in attrs.items())
+# Bind the running launcher once, including when invoked as __main__. Catalog
+# reloads replace metadata, so request handlers and renderers need live values.
+class Handler(StudioHandler):
+    studio = sys.modules[__name__]
 
 
-def _default_app_note(app: AppLauncher) -> str:
-    return app.note or "Local development tool launched from its live project folder."
+def _index_html(url="/"):
+    # Page data, cards and the revision must refer to the same catalog.
+    # Actual launch checks continue to read the latest registrations from disk.
+    with _CATALOG_LOCK:
+        return rendering._index_html(Handler.studio, url, apps_from_catalog(_user_catalog),
+                                     _static_links(), _placeholder_tools())
 
 
-def _card_photos_html(slug: str, label: str) -> str:
-    photos = [_asset_url(photo) for photo in _card_photo_assets(slug)]
-    if not photos:
-        return '<div class="tool-card__photos tool-card__photos--empty"><span>Preview pending</span></div>'
-    while len(photos) < 3:
-        photos.append(photos[-1])
-    escaped = [html.escape(photo) for photo in photos[:3]]
-    escaped_label = html.escape(label)
-    return f"""
-            <div class="tool-card__photos" aria-label="{escaped_label} preview images">
-              <span class="tool-card__shot tool-card__shot--wide" style="background-image:url('{escaped[0]}')"></span>
-              <span class="tool-card__shot tool-card__shot--detail" style="background-image:url('{escaped[1]}')"></span>
-              <span class="tool-card__shot tool-card__shot--soft" style="background-image:url('{escaped[2]}')"></span>
-            </div>
-    """
-
-
-def _card_body_html(
-    *,
-    slug: str,
-    name: str,
-    note: str,
-    group_label: str,
-    kind: str,
-    endpoint: str,
-    planned: bool = False,
-) -> str:
-    planned_html = '<span class="planned-chip">Planned</span>' if planned else ""
-    return f"""
-            <div class="tool-card__body">
-              <span class="category-chip">{html.escape(group_label)}</span>
-              <h2>{html.escape(name)}</h2>
-              {planned_html}
-              <div class="completion-meter" data-completion-meter data-score="0" aria-label="{html.escape(name)} completion">
-                <button type="button" data-completion-value="1" title="Set completion to 1 of 5"></button>
-                <button type="button" data-completion-value="2" title="Set completion to 2 of 5"></button>
-                <button type="button" data-completion-value="3" title="Set completion to 3 of 5"></button>
-                <button type="button" data-completion-value="4" title="Set completion to 4 of 5"></button>
-                <button type="button" data-completion-value="5" title="Set completion to 5 of 5"></button>
-              </div>
-              <p class="tool-card__note">{html.escape(note)}</p>
-              <dl class="tool-card__meta">
-                <div><dt>Type</dt><dd>{html.escape(kind)}</dd></div>
-                <div><dt>Group</dt><dd>{html.escape(group_label)}</dd></div>
-                <div><dt>Status</dt><dd data-role="status-label">Checking</dd></div>
-                <div><dt>Updated</dt><dd data-role="modified-label">-</dd></div>
-                <div class="tool-card__meta-endpoint"><dt>Endpoint</dt><dd>{html.escape(endpoint)}</dd></div>
-              </dl>
-              {_card_photos_html(slug, name)}
-            </div>
-    """
-
-
-def _repo_times(paths: list[Path]) -> tuple[int, int]:
-    created_values: list[float] = []
-    modified_values: list[float] = []
-    for path in paths:
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        created_values.append(getattr(stat, "st_birthtime", stat.st_ctime))
-        modified_values.append(stat.st_mtime)
-    now = int(time.time())
-    created = int(min(created_values)) if created_values else now
-    modified = int(max(modified_values)) if modified_values else now
-    return created, modified
-
-
-def _app_card_attrs(app: AppLauncher, order: int) -> str:
-    group = _card_group(app.slug)
-    created, modified = _repo_times([process.repo for process in app.processes])
-    return (
-        f'data-slug="{html.escape(app.slug)}" '
-        f'data-category="{html.escape(group["category"])}" '
-        f'data-agency="{html.escape(group["agency"])}" '
-        f'data-group-label="{html.escape(group["label"])}" '
-        f'data-tags="{html.escape(" ".join(_card_tags(app.slug)))}" '
-        f'data-created="{created}" '
-        f'data-modified="{modified}" '
-        f'data-name="{html.escape(app.name.lower())}" '
-        f'data-order="{order}"'
-    )
-
-
-def _static_card_attrs(link: StaticLink, order: int) -> str:
-    group = _card_group(link.slug)
-    created, modified = _repo_times([PROJECT_STUDIO_ASSETS / _card_asset(link.slug, "photo")])
-    return (
-        f'data-slug="{html.escape(link.slug)}" '
-        f'data-category="{html.escape(group["category"])}" '
-        f'data-agency="{html.escape(group["agency"])}" '
-        f'data-group-label="{html.escape(group["label"])}" '
-        f'data-tags="{html.escape(" ".join(_card_tags(link.slug)))}" '
-        f'data-created="{created}" '
-        f'data-modified="{modified}" '
-        f'data-name="{html.escape(link.name.lower())}" '
-        f'data-order="{order}"'
-    )
-
-
-def _placeholder_card_attrs(tool: PlaceholderTool, order: int) -> str:
-    group = _card_group(tool.slug)
-    created, modified = _repo_times([PROJECT_STUDIO_ASSETS / _card_asset(tool.slug, "photo")])
-    return (
-        f'data-slug="{html.escape(tool.slug)}" '
-        f'data-category="{html.escape(group["category"])}" '
-        f'data-agency="{html.escape(group["agency"])}" '
-        f'data-group-label="{html.escape(group["label"])}" '
-        f'data-tags="{html.escape(" ".join(_card_tags(tool.slug)))}" '
-        f'data-created="{created}" '
-        f'data-modified="{modified}" '
-        f'data-name="{html.escape(tool.name.lower())}" '
-        f'data-disabled="true" '
-        f'data-order="{order}"'
-    )
-
-
-def _app_mark_html(
-    *,
-    slug: str,
-    motif: str,
-    primary: str,
-    secondary: str,
-    accent: str,
-    glyph: str,
-) -> str:
-    photo = _asset_url(_card_asset(slug, "photo"))
-    icon = _asset_url(_card_asset(slug, "icon"))
-    photo_style = f"--card-photo:url('{html.escape(photo)}');" if photo else ""
-    brand = (
-        f'<img class="app-mark__brand" src="{html.escape(icon)}" alt="" loading="eager" decoding="sync" fetchpriority="high" />'
-        if icon
-        else ""
-    )
-    return f"""
-            <div
-              class="app-mark app-mark--{html.escape(motif)}"
-              data-brand="{str(bool(icon)).lower()}"
-              style="--icon-primary:{html.escape(primary)};--icon-secondary:{html.escape(secondary)};--icon-accent:{html.escape(accent)};{photo_style}"
-              aria-hidden="true"
-            >
-              <span class="app-mark__photo"></span>
-              {brand}
-              <span class="app-mark__glyph">{html.escape(glyph)}</span>
-            </div>
-    """
-
-
-def _text_response(handler: BaseHTTPRequestHandler, text: str, status: int = 200, content_type: str = "text/plain") -> None:
-    if content_type == "text/html":
-        text = studio_auth.inject(text)
-    body = text.encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("content-type", f"{content_type}; charset=utf-8")
-    handler.send_header("cache-control", "no-store")
-    handler.send_header("content-length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
-
-
-def _asset_response(handler: BaseHTTPRequestHandler, relative_path: str) -> None:
-    try:
-        asset_root = PROJECT_STUDIO_ASSETS.resolve()
-        path = _asset_path(relative_path)
-        if path is None or path == asset_root / "credentials.html":
-            _text_response(handler, "Not found", status=404)
-            return
-        info = path.stat()
-        etag = f'"{info.st_mtime_ns:x}-{info.st_size:x}"'
-        # Only already-public visual/code assets may be cached. Documents and
-        # metadata retain no-store and still pass through owner authentication.
-        cacheable = path.suffix.lower() in ('.js', '.css', '.png', '.jpg', '.jpeg', '.webp', '.ico', '.svg', '.woff', '.woff2')
-        if cacheable and handler.headers.get('If-None-Match') == etag:
-            handler.send_response(304)
-            handler.send_header("cache-control", "private, no-cache")
-            handler.send_header("etag", etag)
-            handler.end_headers()
-            return
-        data = path.read_bytes()
-    except OSError:
-        _text_response(handler, "Not found", status=404)
-        return
-    content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    handler.send_response(200)
-    handler.send_header("content-type", content_type)
-    handler.send_header("cache-control", "private, no-cache" if cacheable else "no-store")
-    if cacheable:
-        handler.send_header("etag", etag)
-    handler.send_header("content-length", str(len(data)))
-    handler.end_headers()
-    handler.wfile.write(data)
-
-
-def _app_loading_html(
-    app: AppLauncher,
-    status: dict[str, Any],
-) -> str:
-    if status.get("focused_existing_tab"):
-        return _focused_tab_html(app.name, str(status.get("runtime_url") or app.url), status.get("tab_focus", {}))
-    payload = json.dumps({
-        "appId": app.slug,
-        "url": status.get("runtime_url") or status.get("url") or app.url,
-        "ready": bool(status.get("ready")) or not app.processes,
-        "statusUrl": f"/api/apps/{app.slug}/status",
-        "launchUrl": f"/api/apps/{app.slug}/launch",
-        "diagnostic": str(status.get("diagnostic") or ""),
-        "suggestions": [str(item) for item in (status.get("suggestions") or [])],
-    }).replace("<", "\\u003c")
-    return """<!doctype html><html><head><meta charset="utf-8">
-    <title>Project Studio</title><style>
-    body{margin:0;background:#f4f5f7;color:#202b3a;font:16px -apple-system,sans-serif;padding:8vh 8vw}
-    main{max-width:620px}h1{font-size:30px}p{line-height:1.6}a{color:#1456a0}
-    button{padding:10px 20px;border:0;border-radius:8px;background:#203d63;color:white;cursor:pointer}
-    </style></head><body><main><a href="/">Back to Project Studio</a>
-    <h1 id="heading">Opening app</h1><p id="message">Waiting for the app to be ready...</p>
-    <button id="retry" hidden>Retry</button></main><script>
-    const app = """ + payload + """;
-    const message = document.getElementById('message');
-    const retry = document.getElementById('retry');
-    let running = false;
-    function blocked() {
-      return !app.ready && app.diagnostic
-        ? app.diagnostic + (app.suggestions && app.suggestions.length ? ' \u2014 ' + app.suggestions.join(' ') : '')
-        : '';
-    }
-    function absorb(state) {
-      app.ready = state.ready;
-      app.url = state.runtime_url || state.url || app.url;
-      app.diagnostic = state.diagnostic || '';
-      app.suggestions = state.suggestions || [];
-    }
-    async function open() {
-      if (running) return;
-      running = true;
-      retry.hidden = true;
-      try {
-        // A launch that already failed reports a diagnostic. Surface it now rather
-        // than polling a server that was never started.
-        if (blocked()) throw new Error(blocked());
-        const deadline = Date.now() + 90000;
-        while (true) {
-          if (!app.ready) {
-            const response = await fetch(app.statusUrl);
-            if (response.ok) {
-              absorb(await response.json());
-              if (blocked()) throw new Error(blocked());
-            }
-          }
-          if (app.ready) break;
-          if (Date.now() > deadline) throw new Error('App did not start. Check the launch logs, then retry.');
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-        location.replace(app.url);
-      } catch(error) {
-        message.textContent = error.message;
-        retry.hidden = false;
-      } finally { running = false; }
-    }
-    retry.onclick = async () => {
-      retry.hidden = true;
-      message.textContent = 'Retrying launch...';
-      try {
-        const response = await fetch(app.launchUrl, {method: 'POST'});
-        if (response.ok) absorb(await response.json());
-      } catch {}
-      open();
-    };
-    open();
-    </script></body></html>"""
+_card_photos_html = partial(rendering._card_photos_html, Handler.studio)
+_filter_tags = partial(rendering._filter_tags, Handler.studio)
+_tag_sliders = partial(rendering._tag_sliders, Handler.studio)
 
 
 def _logs_html(app: AppLauncher) -> str:
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{html.escape(app.name)} logs</title>
-  <style>
-    :root {{ color-scheme: dark; font-family: Avenir Next, Helvetica Neue, Helvetica, Arial, sans-serif; }}
-    body {{ margin: 0; color: #ecf7ff; background: #07111c; }}
-    header {{ position: sticky; top: 0; padding: 18px 22px; background: rgba(7,17,28,.9); border-bottom: 1px solid rgba(158,214,237,.18); backdrop-filter: blur(14px); }}
-    h1 {{ margin: 0; font-size: 26px; letter-spacing: -.04em; }}
-    a {{ color: #9ddcf0; }}
-    pre {{ margin: 0; padding: 22px; white-space: pre-wrap; line-height: 1.45; color: #cceeff; font-family: SFMono-Regular, Menlo, Consolas, monospace; }}
-  </style>
-</head>
-<body>
-  <header><h1>{html.escape(app.name)} logs</h1><a href="/">Back to launcher</a></header>
-  <pre>{html.escape(_logs(app))}</pre>
-</body>
-</html>"""
+    return pages._logs_html(app, _logs(app))
 
 
 def _folder_html(app: AppLauncher) -> str:
@@ -2520,619 +1827,7 @@ def _folder_html(app: AppLauncher) -> str:
         message = f"Opened {folder} in Finder."
     except Exception as exc:
         message = f"Could not open {folder}: {exc}"
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Open folder</title>
-  <style>
-    :root {{ color-scheme: dark; font-family: Avenir Next, Helvetica Neue, Helvetica, Arial, sans-serif; }}
-    body {{ min-height: 100vh; margin: 0; display: grid; place-items: center; color: #ecf7ff; background: #07111c; }}
-    main {{ width: min(560px, calc(100vw - 32px)); padding: 28px; border: 1px solid rgba(158,214,237,.18); border-radius: 24px; background: rgba(10,28,43,.78); }}
-    a {{ color: #9ddcf0; }}
-  </style>
-</head>
-<body><main><h1>{html.escape(app.name)}</h1><p>{html.escape(message)}</p><p><a href="/">Back to launcher</a></p></main></body>
-</html>"""
-
-
-def _action_result_html(title: str, message: str, rows: list[str] | None = None) -> str:
-    rows_html = "".join(f"<li>{html.escape(row)}</li>" for row in (rows or []))
-    details = f"<ul>{rows_html}</ul>" if rows_html else ""
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{html.escape(title)}</title>
-  <style>
-    :root {{ color-scheme: dark; font-family: Avenir Next, Helvetica Neue, Helvetica, Arial, sans-serif; }}
-    body {{ min-height: 100vh; margin: 0; display: grid; place-items: center; color: #ecf7ff; background: radial-gradient(circle at 18% 12%, rgba(255, 122, 122, .18), transparent 30rem), linear-gradient(145deg, #05111c, #0a1a28 55%, #08121b); }}
-    main {{ width: min(620px, calc(100vw - 32px)); padding: 28px; border: 1px solid rgba(158,214,237,.18); border-radius: 24px; background: rgba(10,28,43,.82); box-shadow: 0 24px 80px rgba(0,0,0,.34); }}
-    h1 {{ margin: 0 0 12px; font-size: clamp(32px, 5vw, 52px); line-height: .98; letter-spacing: -.055em; }}
-    p, li {{ color: rgba(236,247,255,.72); line-height: 1.5; }}
-    ul {{ margin: 18px 0; padding-left: 20px; }}
-    a {{ color: #9ddcf0; font-weight: 800; }}
-  </style>
-</head>
-<body><main><h1>{html.escape(title)}</h1><p>{html.escape(message)}</p>{details}<p><a href="/">Back to launcher</a></p></main></body>
-</html>"""
-
-
-def _index_html() -> str:
-    projects = [item for kind in ('apps', 'links', 'planned') for item in _user_catalog[kind]]
-    groups = {_card_group(item['slug'])['category']: _card_group(item['slug'])['label'] for item in projects}
-    category_buttons = ''.join(
-        f'<button type="button" data-mode="{html.escape(key)}" role="tab" aria-selected="false">{html.escape(label)}</button>'
-        for key, label in sorted(groups.items(), key=lambda pair: pair[1].casefold()))
-    category_options = ''.join(f'<option value="{html.escape(label)}"></option>' for label in sorted(set(groups.values())) if label != 'Uncategorized')
-    category_fields = ''.join(
-        f'<label>{html.escape(item["name"])}<input data-category-project="{html.escape(item["slug"])}" list="categoryOptions" maxlength="60" value="{html.escape(item.get("category", CARD_GROUPS.get(item["slug"], {}).get("label", "")))}" placeholder="Uncategorized"></label>'
-        for item in projects)
-    initial_payload = json.dumps(
-        {"apps": [_default_status(app) for app in _catalog()] + [_static_link_status(link) for link in _static_links()]}
-    ).replace("</", "<\\/")
-    portfolio_payload = json.dumps(_portfolio_payload()).replace("</", "<\\/")
-    app_cards = "".join(
-        f"""
-        <article class="tool-card" draggable="false" {_app_card_attrs(app, index)} {_detail_attrs(slug=app.slug, name=app.name, note=_default_app_note(app), kind="Local app", endpoint=app.url, launch_url=f"/apps/{app.slug}/open", logs_url=f"/apps/{app.slug}/logs", folder_url=f"/apps/{app.slug}/folder", stop_api=f"/api/apps/{app.slug}/stop")}>
-          <div class="tool-card__main" draggable="false" role="button" tabindex="0" data-open-detail aria-label="View {html.escape(app.name)}">
-            {_app_mark_html(slug=app.slug, motif=app.icon.motif, primary=app.icon.primary, secondary=app.icon.secondary, accent=app.icon.accent, glyph=app.icon.glyph)}
-            {_card_body_html(slug=app.slug, name=app.name, note=_default_app_note(app), group_label=_card_group(app.slug)["label"], kind="Local app", endpoint=app.url)}
-          </div>
-          <span class="status-dot" data-role="dot" title="Checking"></span>
-          <span class="tool-card__recent" data-role="recent-label" hidden></span>
-          <button class="pin-button" type="button" data-pin aria-label="Pin {html.escape(app.name)}">☆</button>
-          <details class="card-menu">
-            <summary aria-label="{html.escape(app.name)} menu">...</summary>
-            <div class="card-menu__panel">
-              <button type="button" data-open-detail-menu>View details</button>
-              <a href="/apps/{html.escape(app.slug)}/open" data-launch-control data-launch-kind="menu">Launch app</a>
-              <a href="/apps/{html.escape(app.slug)}/logs" target="_blank" rel="noopener">Open logs</a>
-              <a href="/apps/{html.escape(app.slug)}/folder" target="_blank" rel="noopener">Open repo folder</a>
-              <button type="button" data-activity-toggle>Move to inactive</button>
-              <a class="danger" href="/apps/{html.escape(app.slug)}/stop">Stop app</a>
-            </div>
-          </details>
-        </article>
-        """
-        for index, app in enumerate(_catalog())
-    )
-    local_count = len(_catalog())
-    static_cards = "".join(
-        f"""
-        <article class="tool-card tool-card--static" draggable="false" {_static_card_attrs(link, local_count + index)} {_detail_attrs(slug=link.slug, name=link.name, note=link.note, kind="External link", endpoint=link.url, launch_url=f"/links/{link.slug}/open", static=True)}>
-          <div class="tool-card__main" draggable="false" role="button" tabindex="0" data-open-detail aria-label="View {html.escape(link.name)}">
-            {_app_mark_html(slug=link.slug, motif=link.icon_motif, primary=link.icon_primary, secondary=link.icon_secondary, accent=link.icon_accent, glyph=link.icon_glyph)}
-            {_card_body_html(slug=link.slug, name=link.name, note=link.note, group_label=_card_group(link.slug)["label"], kind="External link", endpoint=link.url)}
-          </div>
-          <span class="status-dot external status-dot--external" data-role="dot" title="External link"></span>
-          <span class="tool-card__recent" data-role="recent-label" hidden></span>
-          <button class="pin-button" type="button" data-pin aria-label="Pin {html.escape(link.name)}">☆</button>
-          <details class="card-menu">
-            <summary aria-label="{html.escape(link.name)} menu">...</summary>
-            <div class="card-menu__panel">
-              <button type="button" data-open-detail-menu>View details</button>
-              <a href="/links/{html.escape(link.slug)}/open" data-launch-control data-launch-kind="menu">Open website</a>
-              <button type="button" data-activity-toggle>Move to inactive</button>
-            </div>
-          </details>
-        </article>
-        """
-        for index, link in enumerate(_static_links())
-    )
-    placeholder_start = local_count + len(_static_links())
-    tag_filter_buttons = "".join(
-        f'<button type="button" data-tag="{html.escape(item["id"])}" aria-pressed="false">{html.escape(item["label"])}</button>'
-        for item in TAG_FILTERS
-    )
-    placeholder_cards = "".join(
-        f"""
-        <article class="tool-card tool-card--placeholder" draggable="false" {_placeholder_card_attrs(tool, placeholder_start + index)} {_detail_attrs(slug=tool.slug, name=tool.name, note=tool.note, kind="Planned", endpoint="Not configured", launch_url="", disabled=True)}>
-          <div class="tool-card__main tool-card__main--disabled" draggable="false" role="button" tabindex="0" data-open-detail aria-label="View {html.escape(tool.name)} placeholder">
-            {_app_mark_html(slug=tool.slug, motif=tool.icon_motif, primary=tool.icon_primary, secondary=tool.icon_secondary, accent=tool.icon_accent, glyph=tool.icon_glyph)}
-            {_card_body_html(slug=tool.slug, name=tool.name, note=tool.note, group_label=_card_group(tool.slug)["label"], kind="Planned", endpoint="Not configured", planned=True)}
-          </div>
-          <span class="status-dot status-dot--planned" title="Planned"></span>
-          <span class="tool-card__recent" data-role="recent-label" hidden></span>
-          <button class="pin-button" type="button" data-pin aria-label="Pin {html.escape(tool.name)}">☆</button>
-          <details class="card-menu">
-            <summary aria-label="{html.escape(tool.name)} menu">...</summary>
-            <div class="card-menu__panel">
-              <button type="button" data-open-detail-menu>View details</button>
-              <button type="button" data-activity-toggle>Move to active</button>
-            </div>
-          </details>
-        </article>
-        """
-        for index, tool in enumerate(_placeholder_tools())
-    )
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Project Studio</title>
-  <meta name="color-scheme" content="dark" />
-  <style>html,body {{ background: #07111c; color: #ecf7ff; }}</style>
-  <link rel="stylesheet" href="{html.escape(_asset_url_versioned("portfolio.css"))}" />
-  <link rel="stylesheet" href="{html.escape(_asset_url_versioned("studio.css"))}" />
-{_index_preload_links()}
-</head>
-<body>
-  <header>
-    <div class="brand"><p>Local development</p><h1>Project Studio</h1></div>
-    <nav class="mode-nav" aria-label="Project Studio mode">
-      <button class="active" type="button" data-app-mode="studio" aria-pressed="true">Studio</button>
-      <button type="button" data-app-mode="portfolio" aria-pressed="false">Portfolio</button>
-      <a href="/credentials" class="credentials-nav-link">Keys</a>
-    </nav>
-    <button type="button" id="addProjectButton">Add project</button>
-    <div class="header-status" aria-label="Studio status">
-      <section class="resource-advisor" id="resourceAdvisor" aria-label="Resource monitor">
-        <button class="resource-advisor__toggle" id="resourceAdvisorToggle" type="button" aria-expanded="false" title="Show running app resources">
-          <strong id="resourceAdvisorSummary">Loading...</strong>
-        </button>
-        <div class="resource-advisor__panel" id="resourceAdvisorPanel" hidden>
-          <table class="resource-table" aria-label="Running app resource usage">
-            <thead>
-              <tr>
-                <th><button type="button" data-resource-sort="name" aria-pressed="false">App</button></th>
-                <th><button class="active" type="button" data-resource-sort="cpu" aria-pressed="true">CPU</button></th>
-                <th><button type="button" data-resource-sort="memory" aria-pressed="false">RAM</button></th>
-                <th><button type="button" data-resource-sort="runtime" aria-pressed="false">Run</button></th>
-                <th><span>Stop</span></th>
-              </tr>
-            </thead>
-            <tbody id="resourceAdvisorList"><tr><td colspan="5"><p class="resource-advisor__empty">Loading resource usage...</p></td></tr></tbody>
-          </table>
-          <p class="resource-advisor__note">Measured from Project Studio-managed server processes and child processes.</p>
-        </div>
-      </section>
-    </div>
-  </header>
-  <main>
-    <section class="mode-view mode-view--active" id="studioMode" data-mode-view="studio">
-      <section class="control-panel" aria-label="Project Studio filters">
-        <div class="control-row">
-        <div class="segmented" role="tablist" aria-label="View mode">
-          <button class="active" type="button" data-mode="all" role="tab" aria-selected="true">All</button>
-          {category_buttons}
-        </div>
-        <button type="button" id="editCategoriesButton">Edit categories</button>
-        <div class="control-tools">
-          <label class="studio-search" for="studioSearch">
-            <span>Search</span>
-            <input id="studioSearch" type="search" autocomplete="off" placeholder="Search" />
-          </label>
-          <div class="sort-controls visible" id="sortControls">
-            <div class="sort-buttons" role="group" aria-label="Sort apps">
-              <button class="sort-button active" type="button" data-sort="modified" aria-label="Sort by last opened" title="Sort by last opened" aria-pressed="true">Recent</button>
-              <button class="sort-button" type="button" data-sort="name" aria-label="Sort A to Z" aria-pressed="false">A→Z</button>
-              <button class="sort-button" type="button" data-sort="created" aria-label="Sort by created date" aria-pressed="false">Newest</button>
-              <button class="sort-button sort-button--manual" type="button" data-sort="manual" title="Use manual order" aria-label="Use manual order" aria-pressed="false">Manual</button>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div class="agency-row" id="agencyControls">
-        <span>Agency</span>
-        <div class="segmented" role="tablist" aria-label="UN agency">
-          <button class="active" type="button" data-agency="all">All UN</button>
-          <button type="button" data-agency="undp-sids">UNDP SIDS</button>
-          <button type="button" data-agency="undp-seh">UNDP SEH</button>
-          <button type="button" data-agency="gef">GEF</button>
-          <button type="button" data-agency="unfccc">UNFCCC</button>
-          <button type="button" data-agency="gates">Gates</button>
-        </div>
-      </div>
-      <div class="tag-row" id="tagControls">
-        <span>Tags</span>
-        <div class="segmented segmented--tags" role="tablist" aria-label="Project tags">
-          <button class="active" type="button" data-tag="all" aria-pressed="true">All tags</button>
-          {tag_filter_buttons}
-        </div>
-      </div>
-      </section>
-      <section class="grid" id="grid">
-          <div class="section-divider" id="activeDivider" data-activity-drop="active">
-            <span>Active</span>
-            <div class="section-divider__actions">
-              <a class="section-divider__button section-divider__button--danger" href="/stop-all" title="Stop all local apps" aria-label="Stop all local apps">⏹ All</a>
-              <button class="section-divider__button" type="button" id="refresh" title="Reset status" aria-label="Reset status">Reset</button>
-            </div>
-          </div>
-          {app_cards}{static_cards}{placeholder_cards}
-          <div class="section-divider section-divider--inactive" id="inactiveDivider" data-activity-drop="inactive" aria-label="Inactive projects"></div>
-      </section>
-    </section>
-    <section class="mode-view portfolio-mode" id="portfolioMode" data-mode-view="portfolio" hidden>
-      <script type="application/json" id="portfolioData">{portfolio_payload}</script>
-      <section class="portfolio-stage" aria-label="Portfolio preview">
-        <div class="portfolio-stage__bar">
-          <div>
-            <p class="portfolio-eyebrow">Portfolio Mode</p>
-            <h2 id="portfolioStageTitle">Project Studio Portfolio</h2>
-          </div>
-          <div class="portfolio-stage__meta" id="portfolioStageMeta"></div>
-          <details class="portfolio-settings" aria-label="Portfolio settings">
-            <summary>Customize</summary>
-            <div class="portfolio-settings__head">
-              <div>
-                <p class="portfolio-eyebrow">Presentation controls</p>
-                <h2>Customize portfolio</h2>
-              </div>
-              <button class="portfolio-reset" type="button" id="portfolioReset">Reset</button>
-            </div>
-            <div class="portfolio-settings__content" id="portfolioSettings"></div>
-          </details>
-        </div>
-        <div class="portfolio-template-rail" id="portfolioTemplateRail" aria-label="Portfolio templates" hidden></div>
-        <div class="portfolio-preview" id="portfolioPreview" aria-live="polite"></div>
-      </section>
-    </section>
-  </main>
-  <section class="detail-modal" id="detailModal" hidden role="dialog" aria-modal="true" aria-labelledby="detailTitle" tabindex="-1">
-    <div class="detail-modal__backdrop" data-close-detail></div>
-    <article class="detail-modal__panel">
-      <div class="detail-modal__visual" id="detailVisual">
-        <div class="detail-logo" id="detailLogo"></div>
-        <div class="detail-photo-grid" id="detailPhotos"></div>
-        <div class="detail-photo-viewer" id="detailPhotoViewer" hidden>
-          <button class="detail-photo-viewer__close" type="button" id="detailPhotoViewerClose" aria-label="Close preview">×</button>
-          <img id="detailPhotoViewerImage" alt="" />
-          <span id="detailPhotoViewerLabel">Preview</span>
-        </div>
-      </div>
-      <div class="detail-modal__content">
-        <div class="detail-modal__top">
-          <div class="detail-modal__eyebrow"><span id="detailKind">Tool</span><span id="detailStatus">Status</span></div>
-          <div class="detail-modal__title-row">
-            <div class="detail-title-stack">
-              <div class="detail-title-inline">
-                <h2 id="detailTitle"><span id="detailTitleText">Project Studio app</span></h2>
-                <button class="detail-name-edit" type="button" id="detailRenameToggle" aria-label="Edit app name">✎</button>
-              </div>
-              <div class="detail-title-edit" id="detailRenameRow" hidden>
-                <input id="detailRename" type="text" aria-label="Display name" />
-                <button class="detail-action" id="detailRenameSave" type="button">Save</button>
-                <button class="detail-action" id="detailRenameCancel" type="button">Cancel</button>
-              </div>
-            </div>
-            <button class="detail-close" type="button" data-close-detail aria-label="Close app details">×</button>
-          </div>
-          <p class="detail-modal__note" id="detailNote"></p>
-          <p class="detail-modal__description" id="detailDescription"></p>
-          <div class="detail-diagnostic" id="detailDiagnostic" hidden></div>
-        </div>
-        <div class="detail-modal__body">
-          <section class="detail-action-zone detail-action-zone--primary" aria-label="Primary action">
-            <label class="detail-version-control" id="detailVersionWrap" hidden>
-              <span>Version</span>
-              <select id="detailVersion" aria-label="Version to view"></select>
-            </label>
-            <a class="detail-launch" id="detailLaunch" href="#">↗ Launch App</a>
-          </section>
-          <section class="detail-meta-board" aria-label="Project metadata">
-            <div><dt>Group</dt><dd id="detailGroup">-</dd></div>
-            <div><dt>Endpoint</dt><dd id="detailEndpoint">-</dd></div>
-            <div><dt>Completion</dt><dd id="detailCompletion">0 of 5</dd></div>
-            <div><dt>Updated</dt><dd id="detailUpdated">-</dd></div>
-            <div><dt>Role</dt><dd id="detailRole">-</dd></div>
-          </section>
-          <section class="detail-chip-cloud" id="detailChipCloud" aria-label="Tags and technology"></section>
-          <section class="detail-action-zone" aria-label="Links and documentation">
-            <div class="detail-zone-head"><span>Links</span><small>Documentation, folders, logs, and project files</small></div>
-            <div class="detail-link-grid">
-              <button class="detail-action" id="detailDocs" type="button">Readme</button>
-              <a class="detail-action" id="detailDocDownload" href="#" download>Download readme</a>
-              <a class="detail-action" id="detailPdf" href="#" target="_blank" rel="noopener">PDF documentation</a>
-              <a class="detail-action" id="detailFolder" href="#" target="_blank" rel="noopener">Folder / repo</a>
-              <a class="detail-action" id="detailLogs" href="#" target="_blank" rel="noopener">Logs</a>
-            </div>
-          </section>
-          <section class="detail-action-zone detail-action-zone--manage" aria-label="Management actions">
-            <div class="detail-zone-head"><span>Manage</span><small>Layout, status, and local process controls</small></div>
-            <div class="detail-manage-grid">
-              <button class="detail-action" id="detailStar" type="button">☆ Star</button>
-              <button class="detail-action" id="detailActivity" type="button">↕ Move</button>
-              <button class="detail-action detail-action--danger" id="detailStop" type="button">■ Stop</button>
-            </div>
-          </section>
-          <section class="doc-viewer" id="docViewer" aria-live="polite">
-            <div class="doc-viewer__bar"><span>Project Studio readme</span><button class="detail-action" type="button" id="docClose">Hide</button></div>
-            <pre id="docContent"></pre>
-          </section>
-        </div>
-      </div>
-    </article>
-  </section>
-  <dialog id="addProjectDialog" class="project-onboarding">
-    <form id="addProjectForm">
-      <h2>Add a project</h2><p>Register an existing project. This does not install dependencies or execute commands.</p>
-      <label>Name<input name="name" required maxlength="100"></label>
-      <label>Category (optional)<input name="category" list="categoryOptions" maxlength="60" placeholder="e.g. Work, Personal, Research"></label>
-      <label>ID<input name="slug" required pattern="[a-z0-9][a-z0-9_-]*" maxlength="100" placeholder="my-web-app"></label>
-      <label>URL<input name="url" type="url" required placeholder="http://127.0.0.1:5173/"></label>
-      <label>Project folder (optional for hosted links)<input name="repo" placeholder="/path/to/project"></label>
-      <label>Launch command (optional)<input name="command" placeholder="npm run dev"></label>
-      <label>Server port (optional)<input name="port" type="number" min="1" max="65535"></label>
-      <label><input name="trust" type="checkbox"> I approve running this command when I launch the project.</label>
-      <p role="status" id="addProjectMessage"></p>
-      <button type="button" id="cancelAddProject">Cancel</button><button type="submit">Add project</button>
-    </form>
-  </dialog>
-  <datalist id="categoryOptions">{category_options}</datalist>
-  <dialog id="categoriesDialog" class="project-onboarding">
-    <form id="categoriesForm">
-      <h2>Your categories</h2>
-      <p>Type a category beside each project, or choose an existing one. Matching names share a tab. Leave blank for Uncategorized. To rename or remove a category, change its projects here.</p>
-      {category_fields or '<p>Add your first project to start organizing categories.</p>'}
-      <p role="status" id="categoriesMessage"></p>
-      <button type="button" id="cancelCategories">Cancel</button><button type="submit">Save categories</button>
-    </form>
-  </dialog>
-  <script type="application/json" id="studioPreferences">{json.dumps(preferences(state_root())).replace('<', chr(92)+'u003c')}</script>
-  <script type="application/json" id="studioData">{initial_payload}</script>
-  <script src="{html.escape(_asset_url_versioned("studio.js"))}"></script>
-  <script src="{html.escape(_asset_url_versioned("portfolio.js"))}"></script>
-</body>
-</html>"""
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "ProjectStudio/1.0"
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-    def end_headers(self):
-        headers = b''.join(getattr(self, '_headers_buffer', [])).lower()
-        if b'content-security-policy:' not in headers:
-            self.send_header('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'")
-        self.send_header('X-Frame-Options', 'DENY')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Referrer-Policy', 'no-referrer')
-        super().end_headers()
-
-    def do_GET(self) -> None:
-        if studio_auth.protect(self):
-            return
-        _reload_catalog()
-        self._dispatch_get()
-
-    def _dispatch_get(self) -> None:
-        if studio_credentials.handle(self):
-            return
-        path = urlparse(self.path).path
-        if path == "/" or path == "/index.html":
-            _text_response(self, _index_html(), content_type="text/html")
-            return
-        if path == "/healthz":
-            _json_response(self, {"ok": True, "asset_dir": str(PROJECT_STUDIO_ASSETS)})
-            return
-        if path == "/favicon.ico":
-            _text_response(self, "", status=204, content_type="image/x-icon")
-            return
-        if path.startswith("/project-studio-assets/"):
-            _asset_response(self, path.removeprefix("/project-studio-assets/"))
-            return
-        if path == "/api/apps":
-            _json_response(self, {"apps": _launcher_items_statuses()})
-            return
-        if path == "/api/resources":
-            _json_response(self, _resource_advisor_payload())
-            return
-        if path.startswith("/api/apps/") and path.endswith("/status"):
-            slug = path.split("/")[3]
-            app = _find_app(slug)
-            if app is None:
-                _json_response(self, {"error": "Unknown app"}, status=404)
-                return
-            _json_response(self, _app_status(app))
-            return
-        if path == "/api/project-studio/manifest":
-            _json_response(self, _project_studio_manifest())
-            return
-        if path == "/api/project-studio/setup":
-            _json_response(self, _project_studio_setup_payload())
-            return
-        if path == "/stop-all":
-            result = _stop_all_local_apps()
-            rows = [
-                f"{item.get('name', item.get('slug', 'Tool'))}: "
-                f"{sum(1 for process in item.get('stopped', []) if process.get('stopped'))} process(es) stopped"
-                for item in result["stopped"]
-            ]
-            _text_response(
-                self,
-                _action_result_html("Stopped local apps", "All tracked local app processes were asked to stop.", rows),
-                content_type="text/html",
-            )
-            return
-        if path.startswith("/links/") and path.endswith("/open"):
-            slug = path.split("/")[2]
-            link = _find_static_link(slug)
-            if link is None:
-                _text_response(self, "Unknown link", status=404)
-                return
-            _record_item_event(
-                link.slug,
-                "open",
-                ok=True,
-                message="opened hosted/static link",
-            )
-            tab_focus = _focus_existing_browser_tab(link.url)
-            if tab_focus.get("focused"):
-                _text_response(
-                    self,
-                    _focused_tab_html(link.name, link.url, tab_focus),
-                    content_type="text/html",
-                )
-                return
-            _text_response(self, "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=" + html.escape(link.url, quote=True) + "\"></head><body>Opening website</body></html>", content_type="text/html")
-            return
-        if path.startswith("/apps/") and path.endswith("/open"):
-            slug = path.split("/")[2]
-            app = _find_app(slug)
-            if app is None:
-                _text_response(self, "Unknown app", status=404)
-                return
-            selected_version = _app_version_option(slug, _query_value(self.path, "version"))
-            if selected_version and selected_version.get("mode") == "external":
-                target_url = selected_version["endpoint"]
-                _record_item_event(
-                    slug,
-                    "open",
-                    ok=True,
-                    message=f"opened {selected_version['label']}",
-                    details={"url": target_url, "version": selected_version["id"]},
-                )
-                tab_focus = _focus_existing_browser_tab(target_url)
-                if tab_focus.get("focused"):
-                    _text_response(
-                        self,
-                        _focused_tab_html(f"{app.name} {selected_version['id'].upper()}", target_url, tab_focus),
-                        content_type="text/html",
-                    )
-                    return
-                _text_response(self, "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=" + html.escape(target_url, quote=True) + "\"></head><body>Opening app</body></html>", content_type="text/html")
-                return
-            status = _start_app(app)
-            if status.get("ready"):
-                target_url = str(status.get("runtime_url") or status.get("url") or app.url)
-                tab_focus = _focus_existing_browser_tab(target_url)
-                if tab_focus.get("focused"):
-                    status["focused_existing_tab"] = True
-                    status["tab_focus"] = tab_focus
-                    with _launcher_log(app).open("a", encoding="utf-8") as fh:
-                        fh.write(
-                            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Focused existing browser tab "
-                            f"for {target_url} in {tab_focus.get('browser', 'browser')}\n"
-                        )
-            _text_response(
-                self,
-                _app_loading_html(
-                    app,
-                    status,
-                ),
-                content_type="text/html",
-            )
-            return
-        if path.startswith("/apps/") and path.endswith("/logs"):
-            slug = path.split("/")[2]
-            app = _find_app(slug)
-            if app is None:
-                _text_response(self, "Unknown app", status=404)
-                return
-            _text_response(self, _logs_html(app), content_type="text/html")
-            return
-        if path.startswith("/apps/") and path.endswith("/folder"):
-            slug = path.split("/")[2]
-            app = _find_app(slug)
-            if app is None:
-                _text_response(self, "Unknown app", status=404)
-                return
-            _text_response(self, _folder_html(app), content_type="text/html")
-            return
-        if path.startswith("/apps/") and path.endswith("/stop"):
-            slug = path.split("/")[2]
-            app = _find_app(slug)
-            if app is None:
-                _text_response(self, "Unknown app", status=404)
-                return
-            status = _stop_app(app)
-            rows = [f"{process['name']}: {process['message']}" for process in status.get("stopped", [])]
-            _text_response(
-                self,
-                _action_result_html(f"Stopped {app.name}", "The local app was asked to stop.", rows),
-                content_type="text/html",
-            )
-            return
-        if path.startswith("/api/apps/") and path.endswith("/logs"):
-            slug = path.split("/")[3]
-            app = _find_app(slug)
-            if app is None:
-                _text_response(self, "Unknown app", status=404)
-                return
-            _text_response(self, _logs(app))
-            return
-        _text_response(self, "Not found", status=404)
-
-    def do_POST(self) -> None:
-        if studio_auth.protect(self):
-            return
-        if studio_auth.action_path(urlparse(self.path).path):
-            self._dispatch_get()
-            return
-        if studio_credentials.handle(self, mutation=True):
-            return
-        path = urlparse(self.path).path
-        _reload_catalog()
-        if path == "/api/preferences":
-            try:
-                size=int(self.headers.get('Content-Length','0'))
-                if not 0 < size <= 2_000_000: raise ValueError('Preferences exceed limit')
-                values=json.loads(self.rfile.read(size))
-                with _ITEM_STATE_LOCK: save_preferences(state_root(), values)
-                _json_response(self, {'ok':True})
-            except (ValueError, TypeError) as error:
-                _json_response(self, {'error':str(error)},status=400)
-            return
-        if path == "/api/projects/categories":
-            try:
-                from app.registry import assign_categories, save_catalog
-                size = int(self.headers.get('Content-Length', '0'))
-                if not 0 < size <= 65536:
-                    raise ValueError('Expected category assignments smaller than 64 KB')
-                assignments = json.loads(self.rfile.read(size))
-                with _ITEM_STATE_LOCK:
-                    save_catalog(assign_categories(catalog(), assignments))
-                _reload_catalog()
-                _json_response(self, {'ok': True})
-            except (ValueError, TypeError) as error:
-                _json_response(self, {'error': str(error)}, status=400)
-            return
-        if path == "/api/projects/register":
-            try:
-                from app.registry import save_catalog, validate
-                size = int(self.headers.get('Content-Length', '0'))
-                if not 0 < size <= 65536:
-                    raise ValueError('Expected a project definition smaller than 64 KB')
-                payload = json.loads(self.rfile.read(size))
-                item = payload['project']
-                validate({'schema_version': 1, 'apps': [item]})
-                if item.get('processes') and payload.get('trust_commands') is not True:
-                    raise ValueError('Approve the displayed launch commands before registration')
-                with _ITEM_STATE_LOCK:
-                    current = catalog()
-                    if any(p['slug'] == item['slug'] for kind in ('apps','links','planned') for p in current[kind]):
-                        raise ValueError('A project with this ID already exists')
-                    current['apps'].append(item)
-                    save_catalog(current)
-                    _user_catalog.update(current)
-                _json_response(self, {'ok': True}, status=201)
-            except (ValueError, KeyError, TypeError) as error:
-                _json_response(self, {'error': str(error)}, status=400)
-            return
-        if path.startswith("/api/apps/") and path.endswith("/launch"):
-            slug = path.split("/")[3]
-            app = _find_app(slug)
-            if app is None:
-                _json_response(self, {"error": "Unknown app"}, status=404)
-                return
-            _json_response(self, _start_app(app))
-            return
-        if path.startswith("/api/apps/") and path.endswith("/stop"):
-            slug = path.split("/")[3]
-            app = _find_app(slug)
-            if app is None:
-                _json_response(self, {"error": "Unknown app"}, status=404)
-                return
-            _json_response(self, _stop_app(app))
-            return
-        _json_response(self, {"error": "Not found"}, status=404)
+    return pages._folder_html(app, message)
 
 
 def _port_ready(host: str, port: int) -> bool:
@@ -3143,18 +1838,24 @@ def _port_ready(host: str, port: int) -> bool:
 
 
 SERVER_META_FILE = "server.json"
-_CODE_FILES = ("local_tools_launcher.py", "install_related_desktop_apps.py", "app/credentials.py", "studio_cli.py", "app/credential_triage.py", "app/auth.py", "app/dev_access.py")
 
 
-def _code_mtime() -> float:
-    """Newest mtime across the modules whose contents a running server has cached."""
-    newest = 0.0
-    for name in _CODE_FILES:
-        try:
-            newest = max(newest, (PROJECT_STUDIO_ROOT / name).stat().st_mtime)
-        except OSError:
-            continue
-    return newest
+def _code_signature() -> str:
+    """Identify server code at launch, including added and removed modules."""
+    if getattr(sys, 'frozen', False):
+        # Bundled modules live in the executable, outside the source tree.
+        stat = Path(sys.executable).stat()
+        return f'frozen:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}'
+
+    root = PROJECT_STUDIO_ROOT
+    paths = [root / name for name in ('local_tools_launcher.py', 'studio_cli.py')]
+    paths.extend(sorted((root / 'app').rglob('*.py')))
+    digest = hashlib.sha256()
+    for path in paths:
+        if path.is_file() and not path.is_symlink():
+            digest.update(os.fsencode(path.relative_to(root)) + b'\0')
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def _read_server_meta() -> dict[str, Any]:
@@ -3174,22 +1875,17 @@ def _write_server_meta(url: str) -> None:
     payload = {
         "pid": os.getpid(),
         "url": url,
-        "code_mtime": _code_mtime(),
+        "code_signature": _code_signature(),
         "started_at": time.time(),
     }
     try:
-        (UI_STATE_DIR / SERVER_META_FILE).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_json(UI_STATE_DIR / SERVER_META_FILE, payload)
     except OSError:
         pass
 
 
 def _server_is_stale(meta: dict[str, Any]) -> bool:
-    recorded = meta.get("code_mtime")
-    if not isinstance(recorded, (int, float)):
-        # No recorded signature means the server predates this check; assume stale
-        # so edited registry entries cannot be served indefinitely from memory.
-        return True
-    return float(recorded) + 0.001 < _code_mtime()
+    return meta.get("code_signature") != _code_signature()
 
 
 def _replace_running_server(host: str, port: int, meta: dict[str, Any]) -> bool:
@@ -3243,8 +1939,9 @@ def _open_when_ready(url: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the local multi-tool launcher UI.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", choices=("127.0.0.1","localhost"), default="127.0.0.1")
+    from app.paths import default_port
+    parser.add_argument("--port", type=int, default=default_port())
     parser.add_argument("--open", dest="open_browser", action="store_true", default=True)
     parser.add_argument("--no-open", dest="open_browser", action="store_false")
     parser.add_argument("--check", action="store_true", help="Validate app registry and exit.")
@@ -3255,13 +1952,14 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    manifest = _project_studio_manifest()
     if args.check:
+        manifest = _project_studio_manifest()
         print(json.dumps(manifest, indent=2))
         return 1 if manifest["validation"]["errors"] else 0
-    if manifest["validation"]["errors"]:
+    errors = _startup_validation()["errors"]
+    if errors:
         print("Project Studio registry errors:", file=sys.stderr)
-        for item in manifest["validation"]["errors"]:
+        for item in errors:
             print(f"  - {item}", file=sys.stderr)
         return 1
 

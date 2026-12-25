@@ -19,3 +19,6 @@ release/.venv/
 *.p12
 *.p8
 release/vendor/
+
+# Local reusable artwork and provenance
+/Project Media/

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><title>Directory · Project Studio</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/project-studio-assets/studio-header.css">
+<link rel="stylesheet" href="/project-studio-assets/project-checks.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#07131f;color:#edf7fc;font:14px -apple-system,BlinkMacSystemFont,sans-serif;color-scheme:dark}main{max-width:1360px;margin:auto;padding:30px 4vw 80px}h2{font-size:30px;letter-spacing:-1px;margin:0}button,input,select{font:inherit;background:#0e2233;color:inherit;border:1px solid #294458;border-radius:9px;padding:9px 13px}button{cursor:pointer}button:hover,button:focus-visible{border-color:#7fe3cd;color:#86e8ce}button:disabled{opacity:.55}input{flex:1;min-width:230px}a{color:inherit}p{line-height:1.6;color:#98b7cb;margin:5px 0}#bar,.line,.actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.line{justify-content:space-between}#bar{margin:21px 0 12px}.item{display:grid;grid-template-columns:minmax(230px,1fr) minmax(145px,.48fr) auto;gap:18px;align-items:center;padding:18px 0;border-bottom:1px solid #1a3343}.item b{overflow-wrap:anywhere;font-size:16px;letter-spacing:-.22px}.item small{font-size:12px;line-height:1.55;display:block;color:#93afc3;overflow-wrap:anywhere;margin-top:4px}.actions{gap:6px;justify-content:flex-end}.actions button{font-size:12px;padding:7px 10px}.item p{font-size:12px;margin:0;overflow-wrap:anywhere}.app{color:#c7adff!important}.ok{color:#83dec2!important}.warn{color:#ffbe75!important}.github{color:#96ccff!important}#notice{min-height:24px;font-size:13px}#list{margin-top:10px}#question{border:1px solid #426074;background:#102435;color:white;border-radius:17px;max-width:520px;padding:26px}#question::backdrop{background:#030b15b0}#question p{overflow-wrap:anywhere;margin:16px 0}#question h3{font-size:18px;margin:0}@media(max-width:970px){.item{grid-template-columns:1fr 190px}.actions{grid-column:1/-1;justify-content:flex-start}}
+.git{display:grid;grid-template-columns:1fr 1fr 1.35fr;gap:12px}.git strong{color:#b9cfdd;font-size:11px}.item{grid-template-columns:minmax(180px,1fr) minmax(380px,2fr) minmax(140px,.7fr)}@media(max-width:970px){.item{grid-template-columns:1fr}.git{grid-template-columns:repeat(3,minmax(0,1fr))}}
+#bulk[hidden]{display:none}#bulk{justify-content:flex-start;margin:10px 0}#bulk select{font-size:13px}
+#selectProjects[aria-pressed=true]{border-color:#77e6bd;color:#77e6bd}
+.item a{color:#e5f7ff;text-decoration:none}.item a:hover{text-decoration:underline;color:#77e6bd}
+.item input[type=checkbox]{min-width:0;accent-color:#77e6bd;margin:0 9px 0 0}
+.item{padding:10px 0}.item b{font-size:14px}.item select{font-size:12px;padding:3px 5px;margin-top:6px}
+@media(max-width:520px){#bar input{min-width:0;flex-basis:100%}.actions{justify-content:flex-start}}
+</style></head>
+<body><!-- studio-header -->
+<main><div class="line"><div class="check-heading"><h2>Directory</h2>
+<nav class="directory-tabs" aria-label="Directory views"><a href="/directory" aria-current="page">Folders</a><a href="/directory?view=checks">Project checks</a><a href="/directory?view=discover">Discover</a></nav></div><div class="actions"><button id="gaps" hidden>Review gaps</button><button id="register">Open Work Register</button><button id="refresh">Refresh folders</button><button id="checkAll">Check all listed repositories</button><button id="tags" disabled>Apply Finder tags</button></div></div>
+<p id="count">Reading saved projects…</p>
+<div id="bar"><input type="search" placeholder="Search names, paths or checked branches" aria-label="Search projects" id="query">
+<button id="selectProjects" aria-pressed="false">Select</button>
+<select id="life" aria-label="Project lifecycle"><option value="">All stages</option></select>
+<select id="filter" aria-label="Show"><option value="all">All projects</option><option value="apps">Local apps</option><option value="repos">Git repositories</option><option value="changed">Changed</option><option value="launcher">Launcher only</option><option value="unknown">Unknown</option><option value="unchecked">Unchecked</option><option value="research">Project briefs</option><option value="missing">Missing or changed folders</option></select></div>
+<div class="actions" id="bulk" hidden>
+  <button id="selectVisible">Select visible</button><span id="selectionCount"></span>
+  <select id="nextStage" aria-label="New stage"><option value="-" disabled selected>Choose stage</option><option value="">Unassigned</option></select>
+  <button id="applyStage" disabled>Apply stage</button><button id="undoStage" hidden>Undo</button>
+</div>
+<p id="notice" role="status" aria-live="polite"></p><section id="list"></section></main>
+<dialog id="question"><h3>Update this launch folder?</h3><p></p><form method="dialog" class="actions"><button value="cancel">Cancel</button><button value="yes">Update path</button></form></dialog>
+<script src="/project-studio-assets/directory.js"></script></body></html>

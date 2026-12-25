@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discover · Project Studio</title>
+<link rel="stylesheet" href="/project-studio-assets/studio-header.css">
+<link rel="stylesheet" href="/project-studio-assets/project-checks.css">
+<link rel="stylesheet" href="/project-studio-assets/discovery.css">
+</head>
+<body class="checks-page"><!-- studio-header -->
+<main id="checks" class="discovery">
+  <div class="check-top">
+    <div class="check-heading"><h2>Directory</h2>
+      <nav class="directory-tabs" aria-label="Directory views"><a href="/directory">Folders</a><a href="/directory?view=checks">Project checks</a><a href="/directory?view=discover" aria-current="page">Discover</a></nav>
+    </div>
+    <button id="rescan" type="button">Scan folders</button>
+  </div>
+  <p id="coverage">Scan to find unlinked folders in Documents and other local locations.</p>
+  <div class="check-controls">
+    <div class="check-filters" role="group" aria-label="Filter suggestions">
+      <button data-filter="pending" aria-pressed="true">Review <b></b></button>
+      <button data-filter="matches" aria-pressed="false">Matches <b></b></button>
+      <button data-filter="outside" aria-pressed="false">Elsewhere <b></b></button>
+      <button data-filter="dismissed" aria-pressed="false">Dismissed <b></b></button>
+    </div>
+    <div class="check-tools">
+      <input id="findFolder" type="search" autocomplete="off" placeholder="Find a folder or project" aria-label="Find a folder or project">
+    </div>
+  </div>
+  <div class="check-status"><span id="discoverStatus" role="status" aria-live="polite"></span></div>
+  <div id="discoverGrid">
+    <table aria-label="Unlinked folders">
+      <thead><tr><th>Folder</th><th>Evidence</th><th>Possible project</th><th>Actions</th></tr></thead>
+      <tbody id="discoverRows"></tbody>
+    </table>
+    <p id="nothingFound" hidden></p>
+  </div>
+  <div class="check-foot">
+    <details>
+      <summary>Where does Studio look?</summary>
+      <p id="scanRoots"></p>
+      <p>Studio checks folder and file names for repositories, project briefs, software packages, creative projects and pipelines. Inside an existing project it looks for separate repositories, briefs and Studio manifests.</p>
+      <p>The scan skips hidden folders, symbolic links, archives, comparison copies, common dependencies and generated files. A possible match comes from a parent folder or a unique name. Review each suggestion before linking.</p>
+      <p>Only folders in Documents can be linked. Dismiss a suggestion to hide it on this Mac. Restore it under Dismissed.</p>
+    </details>
+  </div>
+  <dialog id="reviewFolder" aria-labelledby="reviewTitle">
+    <form id="linkFolder" autocomplete="off">
+      <h3 id="reviewTitle">Review folder</h3>
+      <p id="folderPath"></p>
+      <p id="folderEvidence"></p>
+      <fieldset id="projectFields">
+        <label>Project<select id="destination"></select></label>
+        <label>Title<input id="folderTitle" required maxlength="100"></label>
+        <div id="newDetails">
+          <label>Code<input id="folderCode" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,39}" title="Use letters, numbers, underscores and hyphens. Start with a letter or number."></label>
+          <label>Organization<input id="folderOrg" required maxlength="80"></label>
+        </div>
+      </fieldset>
+      <p id="folderEffect"></p>
+      <p id="linkError" role="alert"></p>
+      <footer>
+        <button id="cancelReview" type="button">Cancel</button>
+        <button id="saveFolder" type="submit">Link folder</button>
+      </footer>
+    </form>
+  </dialog>
+</main>
+<script src="/project-studio-assets/discovery.js"></script>
+</body></html>

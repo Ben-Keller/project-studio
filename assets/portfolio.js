@@ -12,11 +12,24 @@
 
   const payload = JSON.parse(dataNode.textContent || '{}');
   const projects = Array.isArray(payload.projects) ? payload.projects : [];
+  // Reuse Directory ownership without another lookup or automatic app launch.
+  for(const project of projects.filter(p=>p.groupProfile)){
+    for(const id of project.appIds){
+      const menu=document.querySelector('.tool-card[data-slug="'+CSS.escape(id)+'"] .card-menu__panel');
+      if(!menu || menu.querySelector('[data-workspace]'))continue;
+      const link=document.createElement('a');
+      link.dataset.workspace=project.projectCode;
+      link.href='/directory?view=project&project='+encodeURIComponent(project.projectCode);
+      link.textContent='Project workspace';
+      menu.prepend(link);
+    }
+  }
   const templates = Array.isArray(payload.templates) ? payload.templates : [];
   const defaults = payload.defaults || {};
   const storageKey = 'projectStudioPortfolioSettings';
   const modeStorageKey = 'projectStudioMode';
-  let editorSlug = defaults.featuredSlug || projects[0]?.slug || '';
+  const editRequested = new URLSearchParams(location.search).get('edit');
+  let editorSlug = projects.find(p=>p.slug===editRequested)?.slug || defaults.featuredSlug || projects[0]?.slug || '';
 
   const paletteMap = {
     'cyan-emerald': ['#9ddcf0', '#72efc5'],
@@ -70,18 +83,16 @@
 
   function parseList(value, fallback = []) {
     if (Array.isArray(value)) return value.filter(Boolean);
-    return String(value || '').split(',').map(item => item.trim()).filter(Boolean).length
-      ? String(value).split(',').map(item => item.trim()).filter(Boolean)
-      : fallback;
+    return value == null ? fallback : String(value).split(',').map(item=>item.trim()).filter(Boolean);
   }
 
   function parseMetrics(value, fallback = []) {
     if (Array.isArray(value)) return value;
     const rows = String(value || '').split('\n').map(row => row.trim()).filter(Boolean).map(row => {
       const parts = row.split('|').map(part => part.trim());
-      return { value: parts[0] || '1 surface', label: parts[1] || 'Portfolio metric' };
-    });
-    return rows.length ? rows : fallback;
+      return {value:parts[0],label:parts[1]};
+    }).filter(pair=>pair.label && pair.value);
+    return value == null ? fallback : rows;
   }
 
   function metricText(project) {
@@ -92,6 +103,7 @@
     const override = settings.projectOverrides?.[project.slug] || {};
     const screenshots = { ...(project.screenshots || {}), ...(override.screenshots || {}) };
     return {
+      headline:'', summary:'', description:'', role:'', tags:[], techStack:[], keyFeatures:[], impactMetrics:[],
       ...project,
       ...override,
       screenshots,
@@ -104,7 +116,8 @@
 
   function visibleProjects() {
     const hidden = new Set(settings.hiddenProjects || []);
-    const merged = projects.map(mergedProject).filter(project => !hidden.has(project.slug));
+    const merged = projects.map(mergedProject).filter(project =>
+      !hidden.has(project.slug) && (!project.groupProfile || project.includeProfile));
     const sorted = [...merged];
     const order = settings.ordering || 'priority';
     sorted.sort((a, b) => {
@@ -119,10 +132,6 @@
       return Number(a.displayPriority || 999) - Number(b.displayPriority || 999) || a.name.localeCompare(b.name);
     });
     return sorted;
-  }
-
-  function featuredProject(list = visibleProjects()) {
-    return list.find(project => project.slug === settings.featuredSlug) || list.find(project => project.featured) || list[0] || mergedProject(projects[0]);
   }
 
   function optionHtml(items, selected) {
@@ -154,6 +163,7 @@
     const project = selectedEditorProject();
     const override = settings.projectOverrides?.[project.slug] || {};
     const hidden = new Set(settings.hiddenProjects || []);
+    const privateOnly = hidden.has(project.slug) || (project.groupProfile && !project.includeProfile);
     settingsRoot.innerHTML = `
       <fieldset class="portfolio-fieldset">
         <legend>Page</legend>
@@ -188,20 +198,27 @@
       </fieldset>
       <fieldset class="portfolio-fieldset project-editor">
         <legend>Project editor</legend>
-        <div class="portfolio-control"><label for="portfolioProjectSelect">Project</label><select id="portfolioProjectSelect" data-project-select>${optionHtml(projects.map(item => ({ value: item.slug, label: item.name })), project.slug)}</select></div>
+        <div class="portfolio-control"><label for="portfolioProjectSelect">Project</label><select id="portfolioProjectSelect" data-project-select>${optionHtml(projects.map(item => ({ value: item.slug, label: item.groupProfile ? item.name+' · '+item.projectCode : item.name })), project.slug)}</select></div>
         <div class="project-editor__actions">
-          <button type="button" data-project-toggle="visible">${hidden.has(project.slug) ? 'Show project' : 'Hide project'}</button>
+          <button type="button" data-project-toggle="visible">${privateOnly ? 'Show project' : 'Hide project'}</button>
           <button type="button" data-project-toggle="featured">Make featured</button>
         </div>
         <div class="portfolio-control"><label>Display title</label><input type="text" data-project-field="name" value="${escapeAttr(override.name ?? project.name)}"></div>
         <div class="portfolio-control"><label>Cinematic headline</label><input type="text" data-project-field="headline" value="${escapeAttr(override.headline ?? project.headline)}"></div>
         <div class="portfolio-control"><label>One-sentence summary</label><textarea data-project-field="summary">${escapeHtml(override.summary ?? project.summary)}</textarea></div>
         <div class="portfolio-control"><label>Long description</label><textarea data-project-field="description">${escapeHtml(override.description ?? project.description)}</textarea></div>
+        <div class="portfolio-control"><label>Role</label><input type="text" data-project-field="role" value="${escapeAttr(override.role ?? project.role)}"></div>
+        <div class="portfolio-control"><label>Year or period</label><input type="text" data-project-field="year" placeholder="YYYY or YYYY–present" value="${escapeAttr(project.year)}"></div>
+        <div class="portfolio-control"><button type="button" id="profileDates">Check local commit years</button><small role="status" id="profileYears"></small></div>
+        <div class="portfolio-control"><label>Client or organization</label><input type="text" data-project-field="client" value="${escapeAttr(project.client)}"></div>
+        <div class="portfolio-control"><label>Outcome</label><textarea data-project-field="outcome">${escapeHtml(project.outcome)}</textarea></div>
+        <div class="portfolio-control"><label>Evidence for outcome · private</label><input type="text" data-project-field="evidence" value="${escapeAttr(project.evidence)}"></div>
+        <div class="portfolio-control"><label>Public link · optional</label><input type="url" data-project-field="publicUrl" placeholder="https://" value="${escapeAttr(project.publicUrl)}"></div>
         <div class="portfolio-control"><label>Category</label><input type="text" data-project-field="category" value="${escapeAttr(override.category ?? project.category)}"></div>
         <div class="portfolio-control"><label>Status</label><input type="text" data-project-field="status" value="${escapeAttr(override.status ?? project.status)}"></div>
-        <div class="portfolio-control"><label>Tags (comma-separated)</label><input type="text" data-project-field="tags" value="${escapeAttr((override.tags || project.tags || []).join(', '))}"></div>
-        <div class="portfolio-control"><label>Tech stack (comma-separated)</label><input type="text" data-project-field="techStack" value="${escapeAttr((override.techStack || project.techStack || []).join(', '))}"></div>
-        <div class="portfolio-control"><label>Features (comma-separated)</label><textarea data-project-field="keyFeatures">${escapeHtml((override.keyFeatures || project.keyFeatures || []).join(', '))}</textarea></div>
+        <div class="portfolio-control"><label>Tags (comma-separated)</label><input type="text" data-project-field="tags" value="${escapeAttr(project.tags.join(', '))}"></div>
+        <div class="portfolio-control"><label>Tech stack (comma-separated)</label><input type="text" data-project-field="techStack" value="${escapeAttr(project.techStack.join(', '))}"></div>
+        <div class="portfolio-control"><label>Features (comma-separated)</label><textarea data-project-field="keyFeatures">${escapeHtml(project.keyFeatures.join(', '))}</textarea></div>
         <div class="portfolio-control"><label>Metrics (one per line: value | label)</label><textarea data-project-field="impactMetrics">${escapeHtml(override.impactMetrics || metricText(project))}</textarea></div>
         <div class="portfolio-control"><label>Desktop screenshot path</label><input type="text" data-project-screenshot="desktop" value="${escapeAttr((override.screenshots || {}).desktop ?? project.screenshots?.desktop ?? '')}" placeholder="/project-studio-assets/portfolio-screenshots/${escapeAttr(project.slug)}/desktop.png"></div>
         <div class="portfolio-control"><label>Mobile screenshot path</label><input type="text" data-project-screenshot="mobile" value="${escapeAttr((override.screenshots || {}).mobile ?? project.screenshots?.mobile ?? '')}" placeholder="/project-studio-assets/portfolio-screenshots/${escapeAttr(project.slug)}/mobile.png"></div>
@@ -218,10 +235,7 @@
   function metadataHtml(project) {
     if (!settings.showMetadata) return '';
     return `<div class="portfolio-tags">
-      <span class="portfolio-tag">${escapeHtml(project.category)}</span>
-      <span class="portfolio-tag">${escapeHtml(project.status)}</span>
-      <span class="portfolio-tag">${escapeHtml(project.year)}</span>
-      <span class="portfolio-tag">${escapeHtml(project.client || '')}</span>
+      ${[...new Set([project.category,project.status,project.year,project.client].filter(Boolean))].map(v=>`<span class="portfolio-tag">${escapeHtml(v)}</span>`).join('')}
     </div>`;
   }
 
@@ -257,12 +271,33 @@
     return '';
   }
 
+  const covers=new Map();
+  const artwork=new IntersectionObserver(entries=>{
+    for(const {target,isIntersecting} of entries){
+      if(!isIntersecting)continue;
+      artwork.unobserve(target);
+      const slug=target.dataset.cover;
+      if(!covers.has(slug)){
+        covers.set(slug,fetch('/api/visuals/'+encodeURIComponent(slug)+'/cover.jpg').then(async res=>{
+          if(!res.ok)throw Error();
+          return URL.createObjectURL(await res.blob());
+        }).catch(()=>{covers.delete(slug);return ''}));
+      }
+      covers.get(slug).then(url=>{
+        if(!url || !target.isConnected)return;
+        target.src=url;
+        target.hidden=false;
+        target.nextElementSibling.hidden=true;
+      });
+    }
+  },{rootMargin:'240px'});
   function screenshotFrame(project, kind = 'desktop', options = {}) {
     const frameStyle = options.frameStyle || (kind === 'mobile' ? 'phone' : settings.screenshotFrameStyle || 'browser');
     const src = screenshotPath(project, kind);
     const chrome = frameStyle === 'raw' || frameStyle === 'phone' ? '' : '<div class="frame-chrome"><span></span><span></span><span></span></div>';
     const hidden = src ? 'hidden' : '';
-    const img = src ? `<img data-screenshot-image src="${escapeAttr(src)}" alt="${escapeAttr(project.name)} ${escapeAttr(kind)} screenshot" loading="lazy" decoding="async">` : '';
+    const cover=!src && project.curated && kind==='desktop';
+    const img = cover ? `<img hidden data-screenshot-image data-cover="${escapeAttr(project.coverId || project.slug)}" alt="${escapeAttr(project.name)} project artwork">` : src ? `<img data-screenshot-image src="${escapeAttr(src)}" alt="${escapeAttr(project.name)} ${escapeAttr(kind)} screenshot" loading="lazy" decoding="async">` : '';
     return `<figure class="screenshot-frame screenshot-frame--${escapeAttr(frameStyle)} screenshot-frame--${escapeAttr(kind)}" style="--project-accent:${escapeAttr(project.accentColor || '#72efc5')}" data-shadow="${escapeAttr(settings.imageShadowIntensity || 'strong')}">
       ${chrome}
       <div class="frame-image-wrap">
@@ -272,279 +307,10 @@
     </figure>`;
   }
 
-  function projectIntro(project) {
-    return `<div class="project-copy">
-      ${metadataHtml(project)}
-      <h3 class="project-title">${escapeHtml(project.name)}</h3>
-      <p class="project-headline">${escapeHtml(project.headline)}</p>
-      ${descriptionHtml(project)}
-      ${featuresHtml(project)}
-      ${stackHtml(project)}
-      ${tagsHtml(project)}
-    </div>`;
-  }
-
-  function renderCinematic(list, featured) {
-    const others = list.filter(project => project.slug !== featured.slug).slice(0, 6);
-    return `<article class="portfolio-page tpl-cinematic" ${pageAttrs()}>
-      <div class="portfolio-inner">
-        <section class="hero-layout">
-          <div>
-            <p class="portfolio-hero-kicker">${escapeHtml(settings.studioName)}</p>
-            <h1 class="portfolio-title">${escapeHtml(settings.title)}</h1>
-            <p class="portfolio-subtitle">${escapeHtml(settings.subtitle)}</p>
-            <p class="portfolio-description">${escapeHtml(settings.intro)}</p>
-            ${metricsHtml(featured, 1)}
-          </div>
-          <div class="featured-screens">
-            ${screenshotFrame(featured, 'desktop', { frameStyle: 'browser' })}
-            ${screenshotFrame(featured, 'mobile', { frameStyle: 'phone' })}
-          </div>
-        </section>
-        <section class="project-card" style="--project-accent:${escapeAttr(featured.accentColor)}">${projectIntro(featured)}</section>
-        <section class="project-strip">${others.map(project => `<article class="strip-card" style="--project-accent:${escapeAttr(project.accentColor)}"><span class="portfolio-meta-label">${escapeHtml(project.category)}</span><h3>${escapeHtml(project.name)}</h3><p>${escapeHtml(project.summary)}</p></article>`).join('')}</section>
-      </div>
-    </article>`;
-  }
-
-  function renderEditorial(list) {
-    return `<article class="portfolio-page tpl-editorial" ${pageAttrs('editorial-paper')}>
-      <div class="portfolio-inner">
-        <p class="portfolio-hero-kicker">${escapeHtml(settings.studioName)}</p>
-        <h1 class="portfolio-title">${escapeHtml(settings.title)}</h1>
-        <p class="portfolio-subtitle">${escapeHtml(settings.intro)}</p>
-        <blockquote class="pull-quote">Designed as working interfaces, not static presentations.</blockquote>
-        ${list.slice(0, 8).map(project => `<section class="case-card" style="--project-accent:${escapeAttr(project.accentColor)}"><div>${projectIntro(project)}${metricsHtml(project, 2)}</div>${screenshotFrame(project, 'desktop', { frameStyle: 'raw' })}</section>`).join('')}
-      </div>
-    </article>`;
-  }
-
-  function renderDeviceGrid(list) {
-    return `<article class="portfolio-page tpl-device-grid" ${pageAttrs('gradient')}><div class="portfolio-inner"><header><p class="portfolio-hero-kicker">Device showcase</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.subtitle)}</p></header><section class="portfolio-grid portfolio-grid--3">${list.map(project => `<article class="project-card device-card" style="--project-accent:${escapeAttr(project.accentColor)}"><div class="device-pair">${screenshotFrame(project, 'desktop', { frameStyle: 'browser' })}${screenshotFrame(project, 'mobile', { frameStyle: 'phone' })}</div>${projectIntro(project)}${metricsHtml(project, 2)}</article>`).join('')}</section></div></article>`;
-  }
-
-  function renderGlass(list) {
-    return `<article class="portfolio-page tpl-glass-system" ${pageAttrs('radial-glow')}><div class="portfolio-inner"><p class="portfolio-hero-kicker">Floating system</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.intro)}</p><section class="glass-cloud">${list.map(project => `<article class="project-card glass-card" style="--project-accent:${escapeAttr(project.accentColor)}">${screenshotFrame(project, 'desktop', { frameStyle: 'glass' })}${projectIntro(project)}${metricsHtml(project, 1)}</article>`).join('')}</section></div></article>`;
-  }
-
-  function renderBrutalist(list) {
-    return `<article class="portfolio-page tpl-brutalist" data-theme="light" data-density="${escapeAttr(settings.density)}" data-width="${escapeAttr(settings.pageWidth)}" data-type="${escapeAttr(settings.typographyScale)}" data-motion="${escapeAttr(settings.animationLevel)}"><div class="portfolio-inner"><p class="portfolio-hero-kicker">Product index</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.subtitle)}</p>${list.map((project, index) => `<section class="index-row" style="--project-accent:${escapeAttr(project.accentColor)}"><div class="index-number">${String(index + 1).padStart(2, '0')}</div><div><h2>${escapeHtml(project.name)}</h2><p>${escapeHtml(project.summary)}</p></div><div>${metadataHtml(project)}${featuresHtml(project, 3)}${stackHtml(project)}</div><div>${metricsHtml(project, 1)}</div></section>`).join('')}</div></article>`;
-  }
-
-  function renderInvestor(list) {
-    return `<article class="portfolio-page tpl-investor" ${pageAttrs('solid')}><div class="portfolio-inner"><p class="portfolio-hero-kicker">Investor deck</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.subtitle)}</p>${list.slice(0, 9).map(project => `<section class="deck-slide" style="--project-accent:${escapeAttr(project.accentColor)}"><div class="deck-grid"><div>${metadataHtml(project)}<h2 class="project-title">${escapeHtml(project.name)}</h2><p class="project-headline">${escapeHtml(project.headline)}</p><div class="deck-columns"><div class="deck-pill"><span class="portfolio-meta-label">Problem</span><p>${escapeHtml(project.summary)}</p></div><div class="deck-pill"><span class="portfolio-meta-label">Solution</span><p>${escapeHtml(project.description)}</p></div></div>${metricsHtml(project, 2)}${featuresHtml(project)}</div>${screenshotFrame(project, 'desktop', { frameStyle: 'monitor' })}</div></section>`).join('')}</div></article>`;
-  }
-
-  function renderMobileFirst(list) {
-    return `<article class="portfolio-page tpl-mobile-first" ${pageAttrs('radial-glow')}><div class="portfolio-inner"><p class="portfolio-hero-kicker">Mobile-first showcase</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.subtitle)}</p><section class="phone-wall">${list.map(project => `<article class="phone-card" style="--project-accent:${escapeAttr(project.accentColor)}">${screenshotFrame(project, 'mobile', { frameStyle: 'phone' })}${projectIntro(project)}${metricsHtml(project, 1)}</article>`).join('')}</section></div></article>`;
-  }
-
-  function renderCommandCenter(list, featured) {
-    return `<article class="portfolio-page tpl-command-center" ${pageAttrs('grid')}><div class="portfolio-inner"><p class="portfolio-hero-kicker">Desktop command center</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.intro)}</p><section class="command-layout"><div>${screenshotFrame(featured, 'desktop', { frameStyle: 'monitor' })}</div><aside class="command-card">${projectIntro(featured)}${metricsHtml(featured, 3)}</aside></section><section class="command-list">${list.filter(project => project.slug !== featured.slug).map(project => `<article class="command-card" style="--project-accent:${escapeAttr(project.accentColor)}"><div class="portfolio-grid portfolio-grid--2"><div><h3>${escapeHtml(project.name)}</h3><p>${escapeHtml(project.summary)}</p>${metadataHtml(project)}</div>${screenshotFrame(project, 'desktop', { frameStyle: 'browser' })}</div></article>`).join('')}</section></div></article>`;
-  }
-
-  function renderGallery(list) {
-    return `<article class="portfolio-page tpl-gallery" ${pageAttrs('cinematic-dark')}><div class="portfolio-inner"><p class="portfolio-hero-kicker">Gallery mode</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.subtitle)}</p>${list.map(project => `<section class="gallery-exhibit" style="--project-accent:${escapeAttr(project.accentColor)}"><div>${screenshotFrame(project, 'desktop', { frameStyle: 'raw' })}</div><aside class="gallery-plaque">${metadataHtml(project)}<h2 class="project-title">${escapeHtml(project.name)}</h2><p class="project-headline">${escapeHtml(project.headline)}</p>${descriptionHtml(project)}${tagsHtml(project)}${metricsHtml(project, 2)}</aside></section>`).join('')}</div></article>`;
-  }
-
-  function renderAgency(list, featured) {
-    const selected = list.slice(0, 6);
-    return `<article class="portfolio-page tpl-agency" ${pageAttrs('gradient')}><div class="portfolio-inner"><section class="agency-hero"><div><p class="portfolio-hero-kicker">${escapeHtml(settings.studioName)}</p><h1 class="portfolio-title">${escapeHtml(settings.title)}</h1><p class="portfolio-subtitle">${escapeHtml(settings.intro)}</p>${tagsHtml(featured)}</div>${screenshotFrame(featured, 'desktop', { frameStyle: 'browser' })}</section><section class="selected-work">${selected.map(project => `<article class="project-card" style="--project-accent:${escapeAttr(project.accentColor)}">${screenshotFrame(project, 'desktop', { frameStyle: 'glass' })}<h3>${escapeHtml(project.name)}</h3><p>${escapeHtml(project.summary)}</p>${metadataHtml(project)}${metricsHtml(project, 1)}</article>`).join('')}</section><footer class="agency-footer"><strong>${escapeHtml(settings.studioName)}</strong><span>${escapeHtml(settings.footerText)}</span></footer></div></article>`;
-  }
-
-  function templateName(templateId) {
-    return templates.find(template => template.id === templateId)?.name || templateId || 'Cinematic Hero Wall';
-  }
-
-  function projectTemplate(project, index) {
-    settings.projectTemplates ||= {};
-    const selected = settings.projectTemplates[project.slug];
-    if (selected && templates.some(template => template.id === selected)) return selected;
-    if (settings.template && templates.some(template => template.id === settings.template)) return settings.template;
-    return templates[index % Math.max(templates.length, 1)]?.id || 'cinematic';
-  }
-
-  function projectTemplateSelector(project, selectedTemplate) {
-    return `<label class="panel-look-selector">
-      <span>Look</span>
-      <select data-project-template="${escapeAttr(project.slug)}" aria-label="Template for ${escapeAttr(project.name)}">
-        ${templates.map(template => `<option value="${escapeAttr(template.id)}" ${template.id === selectedTemplate ? 'selected' : ''}>${escapeHtml(template.name)}</option>`).join('')}
-      </select>
-    </label>`;
-  }
-
-  function panelShell(project, index, templateId, bodyHtml, options = {}) {
-    const number = String(index + 1).padStart(2, '0');
-    const label = options.label || templateName(templateId);
-    return `<section class="portfolio-project-panel panel-${escapeAttr(templateId)}" style="--project-accent:${escapeAttr(project.accentColor || '#72efc5')}" data-panel-template="${escapeAttr(templateId)}" data-project="${escapeAttr(project.slug)}">
-      <div class="panel-topline">
-        <span>${number}</span>
-        <span>${escapeHtml(project.category || 'Project')}</span>
-        <span>${escapeHtml(label)}</span>
-      </div>
-      ${projectTemplateSelector(project, templateId)}
-      ${bodyHtml}
-    </section>`;
-  }
-
-  function panelIntroBlock(project, headingTag = 'h2') {
-    return `<div class="panel-copy">
-      ${metadataHtml(project)}
-      <${headingTag} class="project-title">${escapeHtml(project.name)}</${headingTag}>
-      <p class="project-headline">${escapeHtml(project.headline)}</p>
-      <p class="project-summary">${escapeHtml(project.summary)}</p>
-      ${descriptionHtml(project)}
-      ${featuresHtml(project, 4)}
-      ${tagsHtml(project)}
-    </div>`;
-  }
-
-  function renderPanelCinematic(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--hero">
-        ${panelIntroBlock(project)}
-        <div class="panel-screen-stack">
-          ${screenshotFrame(project, 'desktop', { frameStyle: 'raw' })}
-          ${screenshotFrame(project, 'mobile', { frameStyle: 'phone' })}
-        </div>
-      </div>
-      ${metricsHtml(project, 3)}
-    `);
-  }
-
-  function renderPanelEditorial(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--editorial">
-        <div>
-          <p class="portfolio-hero-kicker">${escapeHtml(project.role || settings.studioName)}</p>
-          <h2 class="project-title">${escapeHtml(project.headline)}</h2>
-          <blockquote class="panel-quote">Designed as a working interface, not a static presentation.</blockquote>
-          ${descriptionHtml(project)}
-        </div>
-        <div>
-          ${screenshotFrame(project, 'desktop', { frameStyle: 'raw' })}
-          ${featuresHtml(project, 5)}
-        </div>
-      </div>
-    `);
-  }
-
-  function renderPanelDevice(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--device">
-        <div class="panel-device-copy">${panelIntroBlock(project)}${metricsHtml(project, 2)}</div>
-        <div class="panel-device-wall">
-          ${screenshotFrame(project, 'desktop', { frameStyle: 'browser' })}
-          ${screenshotFrame(project, 'tablet', { frameStyle: 'device' })}
-          ${screenshotFrame(project, 'mobile', { frameStyle: 'phone' })}
-        </div>
-      </div>
-    `);
-  }
-
-  function renderPanelGlass(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--glass">
-        ${screenshotFrame(project, 'desktop', { frameStyle: 'glass' })}
-        <div class="panel-glass-note">${panelIntroBlock(project)}${stackHtml(project)}${metricsHtml(project, 2)}</div>
-      </div>
-    `);
-  }
-
-  function renderPanelBrutalist(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--index">
-        <div class="panel-index-number">${String(index + 1).padStart(2, '0')}</div>
-        <div>
-          <h2 class="project-title">${escapeHtml(project.name)}</h2>
-          <p class="project-headline">${escapeHtml(project.summary)}</p>
-        </div>
-        <div>${metadataHtml(project)}${featuresHtml(project, 4)}${stackHtml(project)}</div>
-        <div>${metricsHtml(project, 2)}</div>
-      </div>
-    `);
-  }
-
-  function renderPanelInvestor(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--deck">
-        <div>
-          <h2 class="project-title">${escapeHtml(project.name)}</h2>
-          <p class="project-headline">${escapeHtml(project.headline)}</p>
-          <div class="panel-deck-columns">
-            <div><span class="portfolio-meta-label">Product surface</span><p>${escapeHtml(project.summary)}</p></div>
-            <div><span class="portfolio-meta-label">Operating value</span><p>${escapeHtml(project.description)}</p></div>
-          </div>
-          ${metricsHtml(project, 3)}
-        </div>
-        ${screenshotFrame(project, 'desktop', { frameStyle: 'monitor' })}
-      </div>
-    `);
-  }
-
-  function renderPanelMobile(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--mobile">
-        <div class="panel-phone-focus">${screenshotFrame(project, 'mobile', { frameStyle: 'phone' })}</div>
-        <div>${panelIntroBlock(project)}${metricsHtml(project, 2)}${stackHtml(project)}</div>
-      </div>
-    `);
-  }
-
-  function renderPanelCommand(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--command">
-        ${screenshotFrame(project, 'desktop', { frameStyle: 'monitor' })}
-        <aside>
-          ${panelIntroBlock(project)}
-          ${metricsHtml(project, 3)}
-          ${stackHtml(project)}
-        </aside>
-      </div>
-    `);
-  }
-
-  function renderPanelGallery(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--gallery">
-        ${screenshotFrame(project, 'desktop', { frameStyle: 'raw' })}
-        <aside class="panel-plaque">
-          ${metadataHtml(project)}
-          <h2 class="project-title">${escapeHtml(project.name)}</h2>
-          <p class="project-headline">${escapeHtml(project.headline)}</p>
-          ${descriptionHtml(project)}
-          ${tagsHtml(project)}
-        </aside>
-      </div>
-    `);
-  }
-
-  function renderPanelAgency(project, index, templateId) {
-    return panelShell(project, index, templateId, `
-      <div class="panel-layout panel-layout--agency">
-        <div>
-          <p class="portfolio-hero-kicker">${escapeHtml(settings.studioName)}</p>
-          ${panelIntroBlock(project)}
-          ${featuresHtml(project, 5)}
-        </div>
-        <div class="panel-agency-media">${screenshotFrame(project, 'desktop', { frameStyle: 'browser' })}</div>
-      </div>
-    `);
-  }
-
-  function renderProjectPanel(project, index) {
-    const templateId = projectTemplate(project, index);
-    if (templateId === 'editorial') return renderPanelEditorial(project, index, templateId);
-    if (templateId === 'device-grid') return renderPanelDevice(project, index, templateId);
-    if (templateId === 'glass-system') return renderPanelGlass(project, index, templateId);
-    if (templateId === 'brutalist') return renderPanelBrutalist(project, index, templateId);
-    if (templateId === 'investor') return renderPanelInvestor(project, index, templateId);
-    if (templateId === 'mobile-first') return renderPanelMobile(project, index, templateId);
-    if (templateId === 'command-center') return renderPanelCommand(project, index, templateId);
-    if (templateId === 'gallery') return renderPanelGallery(project, index, templateId);
-    if (templateId === 'agency') return renderPanelAgency(project, index, templateId);
-    return renderPanelCinematic(project, index, templateId);
-  }
+  const renderProjectPanel = createPortfolioPanelRenderer({
+    templates, getSettings: () => settings, escapeHtml, escapeAttr, metadataHtml, tagsHtml,
+    stackHtml, metricsHtml, featuresHtml, descriptionHtml, screenshotFrame,
+  });
 
   function renderPortfolioDeck(list) {
     return `<article class="portfolio-page portfolio-page--cinematic-spa" ${pageAttrs('cinematic-dark')}>
@@ -575,14 +341,16 @@
   function renderPortfolio() {
     const list = visibleProjects();
     stageTitle.textContent = settings.title || 'Project Studio Portfolio';
-    stageMeta.innerHTML = `<span>${list.length} panels</span><span>Per-project looks</span>`;
+    stageMeta.textContent=list.length+' panels';
     let html = '';
     if (!list.length) {
       html = `<article class="portfolio-page" ${pageAttrs()}><div class="portfolio-inner"><p class="portfolio-hero-kicker">Portfolio</p><h1 class="portfolio-title">No visible projects</h1><p class="portfolio-subtitle">Add a project in Studio, or use the project editor to show a hidden project.</p></div></article>`;
     } else {
       html = renderPortfolioDeck(list);
     }
+    artwork.disconnect();
     previewRoot.innerHTML = html;
+    previewRoot.querySelectorAll('[data-cover]').forEach(image=>artwork.observe(image));
   }
 
   function renderAll() {
@@ -591,13 +359,32 @@
     renderPortfolio();
   }
 
+  let gallery;
+  function loadGallery() {
+    return gallery ??= Promise.all([
+      window.studioGallery(),
+      projects.some(p=>p.groupProfile)
+        ? fetch('/api/gallery/project-covers').then(r=>r.ok ? r.json() : {}).catch(()=>({}))
+        : {}
+    ]).then(([details, covers]) => {
+      for (const project of projects) {
+        if (project.groupProfile) {
+          const coverId = covers[project.slug];
+          if (coverId) Object.assign(project,{coverId, curated:true});
+        } else if (Object.hasOwn(details,project.slug)) {
+          Object.assign(project,details[project.slug]);
+        }
+      }
+    });
+  }
+
   function setMode(mode) {
     const next = mode === 'portfolio' ? 'portfolio' : 'studio';
     window.studioPreferences.setItem(modeStorageKey, next);
     document.querySelectorAll('[data-app-mode]').forEach(button => {
       const active = button.dataset.appMode === next;
-      button.classList.toggle('active', active);
-      button.setAttribute('aria-pressed', String(active));
+      if (active) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
     });
     studioMode.hidden = next !== 'studio';
     portfolioMode.hidden = next !== 'portfolio';
@@ -605,7 +392,14 @@
       studioMode.classList.toggle('mode-view--active', next === 'studio');
       portfolioMode.classList.toggle('mode-view--active', next === 'portfolio');
     });
-    if (next === 'portfolio') renderAll();
+    if (next === 'portfolio') loadGallery().then(() => {
+      if (portfolioMode.hidden) return;
+      renderAll();
+      if (editRequested && editRequested===editorSlug) {
+        settingsRoot.closest('details').open=true;
+        settingsRoot.querySelector('[data-project-field="description"]')?.focus();
+      }
+    });
   }
 
   function ensureOverride(slug) {
@@ -641,7 +435,7 @@
 
   settingsRoot.addEventListener('change', event => {
     const target = event.target;
-    if (target instanceof HTMLSelectElement && target.dataset.projectSelect) {
+    if (target instanceof HTMLSelectElement && target.hasAttribute('data-project-select')) {
       editorSlug = target.value;
       renderSettings();
       return;
@@ -656,6 +450,18 @@
   });
 
   settingsRoot.addEventListener('click', event => {
+    if(event.target.id==='profileDates'){
+      const target=document.getElementById('profileYears');
+      const button=event.target;
+      button.disabled=true;
+      target.textContent='Reading local history…';
+      fetch('/api/directory',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'profiles',op:'years',slug:editorSlug})})
+        .then(res=>res.json()).then(({years})=>{
+          target.textContent=years.length?'Recent commits · '+years.join(', ')+'. Verify your actual work dates.':'No local commit dates found.';
+        }).catch(()=>target.textContent='Could not read local history.').finally(()=>button.disabled=false);
+      return;
+    }
     const choice = event.target.closest('[data-setting-choice]');
     if (choice) {
       settings[choice.dataset.settingChoice] = choice.dataset.value;
@@ -670,7 +476,11 @@
       settings.featuredSlug = editorSlug;
     } else {
       const hidden = new Set(settings.hiddenProjects || []);
-      if (hidden.has(editorSlug)) hidden.delete(editorSlug); else hidden.add(editorSlug);
+      if (slugProject(editorSlug).groupProfile) {
+        const entry=ensureOverride(editorSlug);
+        entry.includeProfile=hidden.has(editorSlug) || !entry.includeProfile;
+        hidden.delete(editorSlug);
+      } else if (hidden.has(editorSlug)) hidden.delete(editorSlug); else hidden.add(editorSlug);
       settings.hiddenProjects = [...hidden];
     }
     saveSettings();
@@ -699,10 +509,20 @@
 
   document.addEventListener('click', event => {
     const modeButton = event.target.closest('[data-app-mode]');
-    if (!modeButton) return;
+    if (!modeButton || event.defaultPrevented || event.button !== 0 ||
+        event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
+    if (location.href !== modeButton.href) history.pushState(null, '', modeButton.href);
     setMode(modeButton.dataset.appMode);
   });
+
+  // A direct link always wins over the last mode saved in this workspace.
+  const initialMode = window.studioPreferences.getItem(modeStorageKey) === 'portfolio' ? 'portfolio' : 'studio';
+  function showRoute() {
+    const mode = new URLSearchParams(location.search).get('mode');
+    setMode(mode === 'portfolio' || mode === 'studio' ? mode : initialMode);
+  }
+  window.addEventListener('popstate', showRoute);
 
   resetButton?.addEventListener('click', () => {
     settings = clone(defaults);
@@ -719,5 +539,5 @@
     if (placeholder) placeholder.hidden = false;
   }, true);
 
-  setMode(window.studioPreferences.getItem(modeStorageKey) === 'portfolio' ? 'portfolio' : 'studio');
+  showRoute();
 })();

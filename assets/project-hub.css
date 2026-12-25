@@ -1,0 +1,42 @@
+body { margin:0; color-scheme:dark; background:#07131f; color:#edf7fc; font:14px -apple-system,BlinkMacSystemFont,sans-serif; }
+#hub, #hub * { box-sizing:border-box; min-width:0; }
+#hub { margin:auto; max-width:1360px; padding:26px clamp(16px,4vw,60px) 56px; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+#hub [hidden] { display:none; }
+#hub h2 { font-size:clamp(25px, 3vw, 34px); letter-spacing:-.04em; margin:0; line-height:1.15; }
+#hub h3 { font-size:16px; letter-spacing:-.025em; margin:0; }
+#hub p, #hub label, #hub span, #hub time, #hubNotice { color:#9cb8ca; font-size:12px; }
+#hub p { margin:8px 0; }
+#hub p:empty { display:none; }
+#hub a { color:#9bdcef; text-decoration:none; font-size:12px; font-weight:600; }
+#hub a:hover { text-decoration:underline; }
+#hub button, #hub .button, #hub select, #hub textarea {
+  cursor:pointer; border:1px solid #29465b; border-radius:9px; color:#d7e9f4; background:#0d2131;
+  padding:5px 10px; font:600 12px/17px -apple-system,BlinkMacSystemFont,sans-serif;
+}
+#hub button:hover, #hub .button:hover { border-color:#83dcc1; color:#8ee5ce; text-decoration:none; }
+#hub button:disabled { opacity:.55; cursor:default; }
+#hub button.primary { color:#061824; background:linear-gradient(120deg,#a8edff,#77e6bd); }
+#hub textarea { width:100%; cursor:text; padding:10px; margin:8px 0; font-size:13px; font-weight:400; resize:vertical; }
+#hub :focus-visible { outline:2px solid #82edcf; outline-offset:2px; }
+#hub .hub-head, #hub .hub-tools, #hub .hub-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+#hub .hub-head, #hub .hub-row { justify-content:space-between; padding-block:8px; }
+#hub .hub-head { gap:12px; }
+#hub .hub-row { border-top:1px solid #1d3343; min-height:35px; }
+#hub > .hub-row { border-top:0; }
+#hub > .hub-head .hub-tools > * { padding:7px 12px; border-radius:20px; }
+#hub .hub-grid { display:grid; grid-template-columns:minmax(0, 1.3fr) minmax(0, 1fr); gap:clamp(24px, 5vw, 78px); }
+#hub section { margin-top:18px; }
+#hub section .hub-head { min-height:46px; }
+#hub .hub-row .detail { flex:1 1 140px; }
+#hub .detail span { display:block; }
+#hub .hub-row time { white-space:nowrap; font-variant-numeric:tabular-nums; }
+#hub #hubHandoff { white-space:pre-wrap; line-height:1.65; max-height:19em; overflow:auto; }
+#hub #hubNoteStatus, #hub #hubRelationStatus, #hub .warn, #hubNotice { color:#ffca7a; }
+#hub .ok { color:#83dcbc; }
+#hub summary { cursor:pointer; color:#9bdcef; font-size:12px; margin-block:6px; }
+#hubPeer { flex:1 1 140px; max-width:100%; }
+#hubLinker { margin-top:10px; }
+@media(max-width:850px) {
+  #hub .hub-grid { grid-template-columns:1fr; gap:0; }
+  #hub { padding-top:12px; }
+}

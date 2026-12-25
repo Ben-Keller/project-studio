@@ -7,27 +7,58 @@ import shutil
 import shlex
 import tempfile
 from .registry import validate
+from .storage import atomic_json, read_bytes
+from .repair import marker_path
+from .paths import catalog_path, directory_path, state_root, mac_root
 
 MEDIA = ('icons', 'photos', 'screenshots', 'portfolio-screenshots', 'docs', 'videos')
 PREFERENCE_KEYS = frozenset(('projectStudioPinnedTools', 'projectStudioActivityGroups',
     'projectStudioManualOrder', 'projectStudioCompletionScores', 'projectStudioRenamedTools',
-    'projectStudioSelectedVersions', 'projectStudioLastOpened', 'projectStudioPortfolioSettings', 'projectStudioMode'))
+    'projectStudioSelectedVersions', 'projectStudioLastOpened', 'projectStudioPortfolioSettings', 'projectStudioMode',
+    'studioCardLayout'))
 
 
-def atomic_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.writing-')
+def project_media_root():
+    if state_root() != mac_root():
+        return state_root() / 'Project Media'
+    return Path.home() / 'Documents' / 'Project Studio' / 'Project Media'
+
+
+def preview_root():
+    # An isolated workspace already owns its gallery. Never fall back to Documents.
+    root = state_root()
+    return root / 'private' / 'gallery-cache' if root == mac_root() else root / 'Project Media'
+
+
+def portfolio_copy(metadata, *, root=None):
+    """Private, reusable copy supplies missing fields. Existing catalog text wins."""
+    from .deployments import presentation
+    result = presentation(metadata)
+    source = (root or project_media_root()) / 'portfolio.json'
     try:
-        with os.fdopen(fd, 'w') as stream:
-            json.dump(value, stream, indent=2); stream.flush(); os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+        if source.resolve() != source or not source.is_file() or source.stat().st_size > 2_000_000:
+            return result
+        defaults = json.loads(source.read_bytes())
+        if isinstance(defaults, dict):
+            for slug, fields in defaults.items():
+                if not isinstance(fields, dict):
+                    continue
+                entry = dict(result.get(slug, {}))
+                for key in ('headline', 'description', 'role', 'summary'):
+                    value = fields.get(key)
+                    if not entry.get(key) and isinstance(value, str) and value.strip():
+                        entry[key] = value.strip()
+                if entry:
+                    result[slug] = entry
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return result
 
 
 def preferences(root):
     path = root / 'preferences.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    raw = read_bytes(path)
+    return json.loads(raw) if raw is not None else {}
 
 
 def save_preferences(root, values):
@@ -43,6 +74,13 @@ def workspace_sources(source, checkout=False):
     pairs = [(state/'private/catalog.json', Path('private/catalog.json')),
              (state/'preferences.json', Path('preferences.json')),
              (state/'credentials', Path('credentials'))]
+    for name in ('directory.json','private/deliverables.json','private/artifacts','private/handoffs','private/profile-reviews.json'):
+        pairs.append((state/name,Path(name)))
+    targets = state / ('deployment-review' if checkout else 'private') / 'launch-targets.json'
+    pairs.append((targets, Path('private/launch-targets.json')))
+    for origin,_ in pairs:
+        if origin.resolve()!=origin:
+            raise ValueError(f'Symbolic links are not portable: {origin}')
     if checkout:
         pairs.append((source/'data', Path('credentials/inventory')))
         pairs.extend((source/'assets'/name, Path('media')/name) for name in MEDIA)
@@ -56,10 +94,28 @@ def fingerprint(root):
             for p in sorted(root.rglob('*')) if p.is_file() and p.name != 'workspace-receipt.json'}
 
 
+def _workspace_versions(state):
+    """Catch a repair or other edit spanning the copy of related files."""
+    directory = directory_path(state)
+    versions = []
+    for path in (catalog_path(state), directory, state / 'preferences.json'):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            versions.append(None)
+        else:
+            versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+    if marker_path(directory).exists():
+        raise ValueError('Pending folder repair. Resolve the Directory edit before copying.')
+    return versions
+
+
 def copy_workspace(source, destination, *, checkout=False, apply=False):
     source, destination = source.resolve(), destination.resolve()
     if source == destination or source in destination.parents or destination in source.parents:
         raise ValueError('Source and destination must be separate, non-nested folders')
+    state = source / "outputs" if checkout else source
+    versions = _workspace_versions(state)
     pairs = workspace_sources(source, checkout)
     catalog_file = next((a for a,b in pairs if str(b)=='private/catalog.json'), None)
     if catalog_file is None:
@@ -98,7 +154,20 @@ def copy_workspace(source, destination, *, checkout=False, apply=False):
         atomic_json(stage/'private/catalog.json',value)
         atomic_json(stage/'workspace-receipt.json', {'sha256':fingerprint(stage), 'source':str(source),
             'excluded':['authentication sessions','running processes','Keychain secrets','browser profiles']})
+        if _workspace_versions(state) != versions:
+            raise ValueError('Source changed during migration; retry with Studio closed')
         os.rename(stage,destination)
     finally:
         if stage.exists():shutil.rmtree(stage)
     return plan
+
+
+def record_backup(destination):
+    """Record only a timestamp and file count after the verified copy succeeds."""
+    from datetime import datetime, timezone
+    receipt = json.loads((destination / 'workspace-receipt.json').read_bytes())
+    file = state_root() / 'private' / 'last-backup.json'
+    if file.resolve() != file:
+        raise ValueError('Unexpected receipt location')
+    atomic_json(file, dict(checked=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                           files=len(receipt['sha256'])))

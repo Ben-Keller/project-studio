@@ -1,0 +1,45 @@
+.discovery button { cursor:pointer; }
+.discovery button:disabled { cursor:progress; opacity:.55; }
+#rescan,#reviewFolder button {
+  background:#122c40; border:1px solid #305268; color:inherit;
+  font:650 13px/18px -apple-system,BlinkMacSystemFont,sans-serif; padding:8px 16px; border-radius:24px;
+}
+#rescan,#reviewFolder #saveFolder { background:linear-gradient(120deg,#a8edff,#77e6bd); color:#061824; border:0; }
+#discoverGrid { border:1px solid #213948; border-radius:12px; max-height:max(280px,calc(100dvh - 340px)); overflow:auto; }
+#discoverGrid table { width:100%; table-layout:fixed; text-align:left; border-collapse:separate; border-spacing:0; font-size:12px; }
+#discoverGrid th { background:#102535; color:#b6cfde; position:sticky; top:0; }
+#discoverGrid th:first-child { width:40%; }
+#discoverGrid th:nth-child(3) { width:20%; }
+#discoverGrid th:last-child { width:155px; }
+#discoverGrid td,#discoverGrid th { height:36px; padding:0 12px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+#discoverGrid tr + tr td { border-top:1px solid #193040; }
+#discoverGrid tbody tr:nth-child(even) { background:#0a1927; }
+#discoverGrid tbody tr:hover { background:#102a3d; }
+#discoverGrid td { color:#a8c1d2; }
+#discoverGrid button { font:600 12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif; color:#98e7d4; background:none; border:0; padding:6px 0; }
+#discoverGrid button:hover { text-decoration:underline; }
+#discoverGrid button + button { margin-left:16px; color:#a8c1d2; }
+#discoverGrid td:first-child button { font-size:13px; max-width:65%; color:#eff7fb; vertical-align:middle; text-overflow:ellipsis; overflow:hidden; }
+#discoverGrid td:first-child span { margin-left:10px; vertical-align:middle; }
+#discoverStatus a { color:#98e7d4; margin-left:10px; }
+#discoverStatus[data-error],#reviewFolder #linkError { color:#ffaf9f; }
+#nothingFound { color:#a8c1d2; padding:6px 14px; font-size:13px; }
+#reviewFolder { width:min(480px,95vw); background:#0c2030; border:1px solid #33566a; color:#edf7fc; padding:24px; border-radius:16px; }
+#reviewFolder::backdrop { background:#030b15b0; }
+#reviewFolder h3 { margin:0 0 12px; font-size:19px; }
+#reviewFolder p { font-size:13px; color:#a8c1d2; line-height:1.5; overflow-wrap:anywhere; margin:6px 0; }
+#reviewFolder #folderPath { color:inherit; user-select:all; }
+#reviewFolder fieldset { margin:16px 0; border:none; padding:0; min-width:0; }
+#reviewFolder label { display:block; margin-top:10px; color:#c3d8e5; font-size:12px; }
+#reviewFolder input,#reviewFolder select { display:block; width:100%; font:inherit; font-size:14px; margin-top:4px; padding:8px; color:#edf7fc; background:#07131f; border:1px solid #305268; border-radius:6px; }
+#reviewFolder footer { display:flex; gap:10px; justify-content:end; margin-top:20px; }
+@media (max-width:950px) {
+  #discoverGrid :is(td,th):nth-child(2) { display:none; }
+  #discoverGrid th:first-child { width:auto; }
+}
+@media (max-width:650px) {
+  #discoverGrid :is(td,th):nth-child(3),#discoverGrid td:first-child span { display:none; }
+  #discoverGrid td:first-child button { max-width:100%; }
+  #discoverGrid td,#discoverGrid th { padding:0 8px; }
+  #discoverGrid th:last-child { width:139px; }
+}

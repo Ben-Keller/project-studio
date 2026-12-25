@@ -1,12 +1,12 @@
 """Local project definitions are data, never executable Python imports."""
+import hashlib
 import json
-import os
 import re
-import tempfile
 from urllib.parse import urlparse
-from .paths import catalog_path
+from .paths import catalog_path, directory_path
+from .repair import commit_repair, marker_path
+from .storage import atomic_bytes, file_lock, json_bytes, read_bytes
 
-EMPTY = {'schema_version': 1, 'apps': [], 'links': [], 'planned': [], 'metadata': {}}
 
 def validate(value):
     if not isinstance(value, dict) or value.get('schema_version') != 1:
@@ -34,29 +34,50 @@ def validate(value):
                     raise ValueError(f'{slug}: each process requires name, repo and command')
                 if any(type(port) is not int or not 1 <= port <= 65535 for port in process.get('ports', [])):
                     raise ValueError(f'{slug}: invalid port')
-    return {**EMPTY, **value}
+    if not isinstance(value.get('metadata', {}), dict):
+        raise ValueError('Catalog metadata must be an object')
+    return {'schema_version': 1, 'apps': [], 'links': [], 'planned': [], 'metadata': {}, **value}
+
+
+class Catalog(dict):
+    """A mutable working copy carrying the revision captured when it was read."""
+    revision = None
+
 
 def catalog():
-    try:
-        return validate(json.loads(catalog_path().read_text()))
-    except FileNotFoundError:
-        return json.loads(json.dumps(EMPTY))
+    raw = read_bytes(catalog_path())
+    if raw is None:
+        return Catalog(validate({'schema_version': 1}))
+    value = Catalog(validate(json.loads(raw)))
+    value.revision = hashlib.sha256(raw).digest()
+    return value
+
+
+def _save(value, repair=None):
+    target = catalog_path()
+    encoded = json_bytes(validate(value), newline=True)
+    with file_lock(target.with_suffix('.lock')):
+        if marker_path(directory_path(target.parent.parent)).exists():
+            raise ValueError('Interrupted folder repair. Complete a Directory edit before saving the catalog.')
+        previous = read_bytes(target)
+        revision = hashlib.sha256(previous).digest() if previous is not None else None
+        if getattr(value, 'revision', None) != revision:
+            raise ValueError('Another writer changed the catalog. Review the latest version.')
+        if repair is None:
+            atomic_bytes(target, encoded)
+        else:
+            commit_repair(*repair, target, previous, encoded)
+        if isinstance(value, Catalog):
+            value.revision = hashlib.sha256(encoded).digest()
+
 
 def save_catalog(value):
-    value = validate(value)
-    target = catalog_path()
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix='.catalog-')
-    try:
-        with os.fdopen(fd, 'w') as stream:
-            json.dump(value, stream, indent=2)
-            stream.write('\n')
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _save(value)
+
+
+def save_repair(value, directory, original, data):
+    _save(value, (directory, original, json_bytes(data, indent=None)))
+
 
 def assign_categories(current, assignments):
     """Update only category fields; preserve launch definitions and legacy metadata."""

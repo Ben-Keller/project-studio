@@ -18,16 +18,19 @@ final class Studio: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     var instanceLock: Int32 = -1
     let port = Int(ProcessInfo.processInfo.environment["PROJECT_STUDIO_PORT"] ?? "18765") ?? 18765
     let state = ProcessInfo.processInfo.environment["PROJECT_STUDIO_DATA_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Project Studio")
+    // The installer exercises the service in an isolated, temporary workspace.
+    let testing = ProcessInfo.processInfo.environment["PROJECT_STUDIO_TEST_WINDOW"] == "hidden"
+        && ProcessInfo.processInfo.environment["PROJECT_STUDIO_DATA_DIR"] != nil
     var origin: URL { URL(string: "http://127.0.0.1:\(port)")! }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         try? FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
         instanceLock = Darwin.open(state.appendingPathComponent("desktop.lock").path, O_CREAT | O_RDWR, 0o600)
         if instanceLock < 0 || flock(instanceLock, LOCK_EX | LOCK_NB) != 0 {
-            NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier })?.activate(options: [.activateAllWindows])
+            if !testing { NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier })?.activate(options: [.activateAllWindows]) }
             NSApp.terminate(nil); return
         }
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(testing ? .accessory : .regular)
         updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
         let menu = NSMenu()
         let item = NSMenuItem()
@@ -35,19 +38,23 @@ final class Studio: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         appMenu.addItem(withTitle: "About Project Studio", action: #selector(about), keyEquivalent: "")
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(updates), keyEquivalent: "")
         appMenu.addItem(withTitle: "Reload", action: #selector(reload), keyEquivalent: "r")
+        appMenu.addItem(withTitle: "Restart Studio Service", action: #selector(restartService), keyEquivalent: "")
         appMenu.addItem(withTitle: "Open Application Data", action: #selector(openData), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Project Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         for entry in appMenu.items where entry.action != #selector(NSApplication.terminate(_:)) { entry.target = self }
         item.submenu = appMenu; menu.addItem(item); NSApp.mainMenu = menu
         let configuration = WKWebViewConfiguration()
+        if testing { configuration.websiteDataStore = .nonPersistent() }
         configuration.applicationNameForUserAgent = "ProjectStudioNative"
         web = WKWebView(frame: .zero, configuration: configuration)
         web.navigationDelegate = self; web.uiDelegate = self
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Project Studio"; window.contentView = web
         window.minSize = NSSize(width: 760, height: 540); window.isReleasedWhenClosed = false
-        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        if !testing {
+            window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        }
         web.loadHTMLString("<body style='background:#0b1925;color:#dce8e8;font:22px -apple-system;padding:64px'><h1>Project Studio</h1><p>Starting your local workspace…</p></body>", baseURL: nil)
         start()
     }
@@ -73,6 +80,7 @@ final class Studio: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
                 DispatchQueue.main.async {
                     guard let self, !self.quitting else { return }
                     self.poll?.invalidate()
+                    if self.restarting { self.restarting = false; self.start(); return }
                     if self.attempts > 0 && self.recoveryCount < 1 {
                         self.recoveryCount += 1
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.start() }
@@ -84,15 +92,21 @@ final class Studio: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         } catch { fail("Could not start the bundled service. Open Application Data to inspect desktop.log.") }
     }
     func checkReady() {
-        guard !checking else { return }
+        guard !checking, !quitting, let process = server, process.isRunning else { return }
         attempts += 1
-        if attempts > 120 || server?.isRunning != true { poll?.invalidate(); fail("Startup did not complete. Open Application Data to inspect desktop.log."); return }
+        if attempts == 121 {
+            // A slow service can still become ready. Keep checking until it exits or responds.
+            poll?.invalidate()
+            fail("Still waiting for the local service. Studio will open automatically when it is ready. You can also choose Restart Studio Service from the Project Studio menu.")
+            poll = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.checkReady() }
+        }
         checking = true
         var request = URLRequest(url: origin.appendingPathComponent("healthz")); request.timeoutInterval = 1
         URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
             DispatchQueue.main.async {
-                guard let self else { return }; self.checking = false
-                guard let data, let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any], body["application"] as? String == "project-studio", body["pid"] as? Int32 == self.server?.processIdentifier else { return }
+                guard let self, self.server === process, !self.quitting else { return }
+                self.checking = false
+                guard process.isRunning, let data, let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any], body["application"] as? String == "project-studio", body["pid"] as? Int32 == process.processIdentifier else { return }
                 self.poll?.invalidate(); self.loadStudio()
             }
         }.resume()
@@ -105,7 +119,19 @@ final class Studio: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         web.load(URLRequest(url: url.url!))
     }
     func fail(_ message: String) { web.loadHTMLString("<body style='font:18px -apple-system;padding:48px'><h1>Project Studio</h1><p>\(message)</p></body>", baseURL: nil) }
-    @objc func reload() { if server?.isRunning == true { loadStudio() } else { recoveryCount = 0; start() } }
+    @objc func reload() {
+        if server?.isRunning != true { recoveryCount = 0; start(); return }
+        if poll?.isValid == true { checkReady() } else { loadStudio() }
+    }
+    private var restarting = false
+    @objc func restartService() {
+        guard !restarting else { return }
+        recoveryCount = 0
+        guard let process = server, process.isRunning else { start(); return }
+        restarting = true
+        poll?.invalidate()
+        process.terminate()
+    }
     @objc func openData() { NSWorkspace.shared.open(state) }
     @objc func about() { NSApp.orderFrontStandardAboutPanel(nil) }
     @objc func updates() {

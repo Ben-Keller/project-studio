@@ -14,6 +14,7 @@ import threading
 import time
 from urllib.parse import urlparse, urlencode
 
+from app import navigation
 from app.paths import auth_root
 AUTH_DIR = auth_root()
 SESSIONS = {}
@@ -120,12 +121,15 @@ def handle_session(handler):
 
 
 def loader(handler):
+    # Static navigation only. Workspace data is fetched after authentication.
+    active = navigation.current_view(handler.path)
+    nav = navigation.header(active) if active else ''
     send(handler, '<!doctype html><html><head><meta charset="utf-8"><title>Open Studio</title>'
          '<meta name="viewport" content="width=device-width, initial-scale=1">'
          '<meta name="color-scheme" content="dark">'
          '<link rel="stylesheet" href="/project-studio-assets/studio-loading.css">'
          '<script src="/project-studio-assets/studio-auth.js" defer></script></head>'
-         '<body data-studio-load><p id="studio-unlock">Opening Studio…</p></body></html>', kind='text/html')
+         f'<body data-studio-load>{nav}<p id="studio-unlock">Opening Studio…</p></body></html>', kind='text/html')
 
 
 def action_path(path):

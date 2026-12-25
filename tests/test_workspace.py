@@ -39,3 +39,16 @@ class WorkspaceTests(unittest.TestCase):
         copy_workspace(self.source,self.root/'new',checkout=True,apply=True)
         migrated=json.loads((self.root/'new/private/catalog.json').read_text())
         self.assertEqual(migrated['apps'][0]['processes'][0]['command'],'@studio:spa --port 9999')
+
+    def test_private_project_context_round_trip(self):
+        names=['directory.json','private/artifacts/X.md','private/handoffs/X.md']
+        for name in names:
+            file=self.source/'outputs'/name
+            file.parent.mkdir(parents=True,exist_ok=True)
+            file.write_text('{}')
+        backup=self.root/'backup'
+        copy_workspace(self.source,backup,checkout=True,apply=True)
+        restored=self.root/'restored'
+        copy_workspace(backup,restored,apply=True)
+        for name in names:
+            self.assertEqual((restored/name).read_text(),'{}')

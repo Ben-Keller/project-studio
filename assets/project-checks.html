@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project checks · Project Studio</title>
+<link rel="stylesheet" href="/project-studio-assets/studio-header.css">
+<link rel="stylesheet" href="/project-studio-assets/project-checks.css">
+</head>
+<body class="checks-page"><!-- studio-header -->
+<main id="checks">
+  <div class="check-top">
+    <div class="check-heading"><h2>Directory</h2>
+      <nav class="directory-tabs" aria-label="Directory views"><a href="/directory">Folders</a><a href="/directory?view=checks" aria-current="page">Project checks</a><a href="/directory?view=discover">Discover</a></nav>
+    </div>
+    <div class="check-actions">
+      <div id="checkMode" class="check-filters" role="group" aria-label="Check mode">
+        <button data-check-mode="quick" aria-pressed="false" title="Local files and registrations only">Quick</button>
+        <button data-check-mode="functional" aria-pressed="true" title="Also verify running apps">Functional</button>
+        <button data-check-mode="full" aria-pressed="false" title="Also discover folders and check media sets, Git objects and backups">Full</button>
+      </div>
+      <label title="Send a HEAD request to each saved website"><input type="checkbox" id="includeWeb"> Web links</label>
+      <button id="runChecks" type="button">Run checks</button>
+    </div>
+  </div>
+  <p id="coverage"></p>
+  <div class="check-controls">
+    <div class="check-filters" role="group" aria-label="Filter by result">
+      <button data-result="all" aria-pressed="true">All <b></b></button>
+      <button data-result="changed" aria-pressed="false">Changed <b></b></button>
+      <button data-result="fail" aria-pressed="false">Blocked <b></b></button>
+      <button data-result="review" aria-pressed="false">Review <b></b></button>
+      <button data-result="pass" aria-pressed="false">Clear <b></b></button>
+    </div>
+    <div class="check-tools">
+      <input id="checkSearch" type="search" placeholder="Find a project or app" aria-label="Search project checks" autocomplete="off">
+      <select id="checkFilter" aria-label="Filter checks">
+        <option value="">All checks</option>
+        <option value="regressed">New issues</option><option value="fixed">Resolved issues</option><option value="folders">Folder issues</option>
+        <option value="launch">Launch issues</option><option value="response">Response issues</option>
+        <option value="info">Missing info</option><option value="media">Media issues</option>
+        <option value="git">Git issues</option><option value="idle">Stopped apps</option>
+        <option value="unknown">Unverified responses</option><option value="standalone">Standalone cards</option>
+        <optgroup id="savedFilters" label="Saved views"></optgroup>
+      </select>
+    </div>
+  </div>
+  <form id="savePreset" hidden>
+    <input id="presetName" required maxlength="40" placeholder="View name" aria-label="View name">
+    <select id="presetList" aria-label="Remove saved view" hidden></select>
+    <button id="presetSave" type="submit">Save view</button>
+    <button id="presetCancel" type="button">Cancel</button>
+  </form>
+  <p id="scanNote" role="status" hidden></p>
+  <div class="check-status"><span id="checkStatus" role="status" aria-live="polite"></span><time id="checkedAt"></time></div>
+  <section id="checkGrid" aria-label="Check results">
+    <table><thead><tr id="checkColumns"></tr></thead><tbody id="checkRows"></tbody></table>
+    <p id="checkEmpty" hidden>No matching projects. <button id="clearChecks">Clear filters</button></p>
+  </section>
+  <div class="check-foot">
+    <span id="responses"></span>
+    <details id="checkHistory"><summary>Recent runs</summary><div id="historyRows"></div></details>
+    <details><summary>What gets checked?</summary>
+      <p>Each project has one row, including all its folders and apps. Web links and planned cards appear separately when they have no project code. Expand a row for details.</p>
+      <p><b>Quick</b> checks folders, saved approvals, launch files, URL format, portfolio text, card images, UI changes and local Git commits. It runs offline.</p>
+      <p><b>Functional</b> also requests registered health pages for running apps. Studio verifies page titles or JSON fields when configured. Web links adds one HEAD request per saved website.</p>
+      <p><b>Full</b> adds a search for unlinked work in local user folders. It also checks Git commit objects, capture briefs, JPEG files, media links and the last Studio workspace backup receipt.</p>
+      <p>Studio never starts apps, changes approvals, follows redirects or signs in. Clear means the checks performed found no issues. A stopped or unverified app has no live result. A dash means the check does not apply.</p>
+      <p>Changed compares runs with the same mode and network options. The last successful response stays visible when an app stops. Use the filter menu to save searches and sort order in this browser.</p>
+    </details>
+  </div>
+</main>
+<!-- saved-results -->
+<script src="/project-studio-assets/project-checks.js"></script>
+</body></html>

@@ -212,8 +212,3 @@ $('close-detail').onclick = () => $('detail').close();
 $('metadata-form').onsubmit = e => { e.preventDefault(); const form = e.currentTarget; busy(form.querySelector('.primary'), async () => { await api('metadata',Object.fromEntries(new FormData(form))); $('detail').close(); await load(); notice('Credential details saved.'); }); };
 $('download').onclick = () => { const blob = new Blob([JSON.stringify(data,null,2)],{type:'application/json'}); const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href=url; a.download='studio-credential-metadata.json'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000); };
 load().then(() => { const q = new URLSearchParams(location.search), project=q.get('project'); if (data.studio_cards.some(c => c.slug === project)) { $('filter-project').value=project; $('add-project').value=project; $('connect-project').value=project; updateConnection(); updateTarget(); render(); } if (q.get('consumer') && data.bindings[project]?.consumers?.[q.get('consumer')]) { $('add-consumer').value=q.get('consumer'); updateTarget(); } $('key-name').value=q.get('name') || ''; tab(location.hash.slice(1)); }).catch(error => notice(error.message,true));
-
-// Preserve the destination when returning to the shared Studio shell.
-document.querySelectorAll("[data-return-mode]").forEach(link => link.addEventListener("click", () => {
-  localStorage.setItem("projectStudioMode", link.dataset.returnMode);
-}));
